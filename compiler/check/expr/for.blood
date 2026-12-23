@@ -408,7 +408,7 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
     let plan = pat_walk(env, mut s, each.binder, PatPlace { path: [], t: elem, input: access }, at, PatTrail { ids: [] })?
     let pat = pat_scope(mut s, plan, binder)
     let borrow = !(binder is blood.Binder.Mut) && access is PatInput.View && pat_peel_has_linear(env, mut s, elem, at)?
-    if borrow { pat_downgrade_linear_views(env, mut s, mut pat.bindings, at)? }
+    pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut pat.bindings, at)?
     let apart = consume && pat_opens(env.d.pats, each.binder, PatTrail { ids: [] })
     // Keep the element place for a view of a read-only binder. The pattern root and
     // the binder are both refilled each turn; neither can back a view across turns.
@@ -442,6 +442,7 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
     let dispatch = s.b.at
     s.b.at = Option.None
     let body = s.b.new_block()
+    let arm_use_lo = s.b.uses.len()
     s.b.enter(body)?
     let locals = pat_locals(root, pat.bindings)
     if turn.item_local is .Some(got) { locals.push(blood.Ordinal.of(got.to_u64())) }
@@ -465,7 +466,7 @@ pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn
     let rows = ref_rows(plan, pat.bindings, body, at)?
     let fuel: u64 = 8192
     s.b.at = dispatch
-    pat_tree(env, mut s, DecisionEnv { root, origin: r.expr, borrow }, rows, [], mut fuel)?
+    pat_tree(env, mut s, DecisionEnv { root, origin: r.expr, borrow, arm_use_lo, arm_use_hi: s.b.uses.len() }, rows, [], mut fuel)?
     s.b.at = done
     out
 }

@@ -216,7 +216,7 @@ priv fn catch_alts_walk(env: Env, p: std.meta.Pat, at: blood.Site, trail: PatTra
             if ref_.id < env.d.refs.len() && env.d.refs[ref_.id] is blood.DefRef.Open {
                 fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a `catch` arm must name its error type (e.g. `Error.Variant { .. }`), not a leading-dot variant" }])
             }
-            if out.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
+            if out.len() >= PAT_MAX_ROWS { fail gap(at, .Budget) }
             out.push(CatchAlt { pat: p, error: target(env, ref_, at)?.path })
         }
         std.meta.PatNode.Or { alts } => {
@@ -256,7 +256,7 @@ priv fn catch_branch_plan(env: Env, mut s: State, pats: Vec<std.meta.Pat>, t: bl
                 if rows.len() != 0 { catch_check_slots(env, s, rows[0].slots, part_rows[ri].slots, at)? }
                 else { catch_check_slots(env, s, part_rows[0].slots, part_rows[ri].slots, at)? }
             }
-            if n >= 1024 { fail gap(at, blood.Feature.Budget) }
+            if n >= PAT_MAX_ROWS { fail gap(at, .Budget) }
         }
         rows.append_move(move part_rows)
         shapes.push(part.normalized)
@@ -333,6 +333,7 @@ priv fn catch_arm(
     for bi in 0..branches.len() {
         let i = branches[bi].index
         let pat = pat_scope(mut s, plans[bi], blood.Binder.Move)
+        pat_downgrade_borrowed_linear_views(env, mut s, plans[bi], false, mut pat.bindings, a)?
         let block = match shared {
             .Some(value) => value
             .None => {
@@ -518,6 +519,7 @@ pub fn catch_one(
         if !known { s.b.pass_on_landing(env.sigs, a)? }
     }
     let guards_from = s.pat_guards.len()
+    let arm_use_lo = s.b.uses.len()
     try {
         for k in 0..arms.len() {
             let branches = catch_branches(env, arms, k, groups, tail, at)?
@@ -545,7 +547,7 @@ pub fn catch_one(
             s.b.at = Option.None
             s.b.enter(entry)?
             let fuel: u64 = 8192 + 4 * group.rows.len()
-            pat_tree(env, mut s, DecisionEnv { root: group.root, origin: r.expr }, group.rows, [], mut fuel)?
+            pat_tree(env, mut s, DecisionEnv { root: group.root, origin: r.expr, arm_use_lo, arm_use_hi: s.b.uses.len() }, group.rows, [], mut fuel)?
         }
         if tail is CatchTail.PassOn && !passed { fail reject(at, blood.Code.UnreachableCatchArm, [blood.DiagArg.Word { text: "the arms above already catch every failure, so `_ => ?` has nothing to pass on: delete it" }]) }
         s.b.at = Option.None

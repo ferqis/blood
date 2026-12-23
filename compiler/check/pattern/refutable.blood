@@ -30,17 +30,13 @@ pub fn ref_is_plan(env: Env, mut s: State, p: std.meta.Pat, place: PatPlace, at:
     match env.d.pats[p.id] {
         std.meta.PatNode.Bind => fail reject(at, blood.Code.InvalidOperator, [pat_type_arg(s.b.g.types, place.t), blood.DiagArg.Word { text: REF_IS_BIND_HINT }])
         std.meta.PatNode.Or { alts } => {
-            if alts.len() < 2 { fail missing(at, blood.Construct.Malformed) }
+            if alts.len() < 2 { fail missing(at, .Malformed) }
+            if alts.len() > PAT_MAX_ROWS { fail gap(at, .Budget) }
             let rows: Vec<PatRow> = Vec.with_capacity(alts.len())
             let shapes: Vec<Pat> = Vec.with_capacity(alts.len())
             for alt in alts {
                 let plan = ref_is_plan(env, mut s, alt, place, at, next)?
-                let plan_rows = plan.rows
-                for row in plan_rows {
-                    if row.slots.len() != 0 { fail reject(at, blood.Code.UnsupportedPattern, []) }
-                }
-                rows.append_move(move plan_rows)
-                shapes.push(plan.normalized)
+                pat_or_append(env, mut s, mut rows, mut shapes, move plan, at)?
             }
             PatPlan { normalized: Pat.Or { alts: shapes }, rows }
         }
@@ -87,10 +83,11 @@ pub fn ref_is(env: Env, mut s: State, r: Request, base: std.meta.Expr, p: std.me
             s.vals[value.to_u64()].shape = VShape.Use { place, access: blood.Binder.Move, copy: false }
         }
     }
-    let borrow = !apart && !explicit_move && !fresh_temp && pat_peel_has_linear(env, mut s, t, at)?
+    let owned_affine = !borrowed_place && pat_owned_affine(env, mut s, base, t, at)?
+    let borrow = !apart && !explicit_move && !fresh_temp && !owned_affine && pat_peel_has_linear(env, mut s, t, at)?
     let scoped = pat_scope(mut s, tested, blood.Binder.Move)
     if mode is RefBind.TestOnly && scoped.bindings.len() != 0 { fail reject(at, blood.Code.UnsupportedPattern, []) }
-    if borrow { pat_downgrade_linear_views(env, mut s, mut scoped.bindings, at)? }
+    pat_downgrade_borrowed_linear_views(env, mut s, tested, borrow, mut scoped.bindings, at)?
     let (added_narrow, narrow_binds): (Vec<Narrow>, Vec<PatBindAt>) = if mode is RefBind.Bind && tested.rows.len() == 1 {
         ref_narrow_binds(env, mut s, r.scope, base, p, t, at)?
     } else { ([], []) }
@@ -106,9 +103,9 @@ pub fn ref_is(env: Env, mut s: State, r: Request, base: std.meta.Expr, p: std.me
     } else { (value, t) }
     let root = pat_root(mut s, root_ty, if take_apart { blood.PatternExit.Apart } else { blood.PatternExit.Whole })
     let bound = if linear && !apart && !consume { v_bind_view(env, mut s, root, subject)? } else { v_bind(env, mut s, root, subject)? }
-    // A `match` over a binding of a value the test leaves whole owns only what the binding does,
-    // judged even when the test is dead code, since its body is still checked.
-    let binds: Vec<MatchCopyBind> = if take_apart { [] } else {
+    // A `match` over a binding of a value left whole, or over any slot reached through a `view`,
+    // owns only what the binding does, judged even when the test is dead code.
+    let binds: Vec<MatchCopyBind> = if take_apart && !pat_plan_has_borrow(tested) { [] } else {
         let staged = match_stage_mark(s)
         match_pat_judge(env, mut s, r, base, t, tested, scoped.bindings, [staged])?
     }
@@ -623,6 +620,7 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
     s.b.settle_scopes(held)?
     let dispatch = s.b.at
     s.b.at = Option.None
+    let arm_use_lo = s.b.uses.len()
     let fallback: Option<blood.cfg.BlockId> = match else_body {
         .None => .None
         .Some(e) => {
@@ -634,11 +632,13 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
             .Some(bb)
         }
     }
-    let borrow = access is PatInput.View && pat_peel_has_linear(env, mut s, actual, site(input))?
+    let borrow = access is .View && !pat_owned_affine(env, mut s, input, actual, site(input))?
+        && pat_peel_has_linear(env, mut s, actual, site(input))?
     let p = pat_scope(mut s, plan, blood.Binder.Move)
-    if borrow { pat_downgrade_linear_views(env, mut s, mut p.bindings, at)? }
-    // A `match` over a binding of a value left whole owns only what the binding does.
-    if access is PatInput.View { match_pat_judge_at(env, mut s, r, input, t, plan, p.bindings, staged)? }
+    pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut p.bindings, at)?
+    // A `match` over a binding of a value left whole, or over a slot reached through a `view`,
+    // owns only what the binding does.
+    if access is .View || pat_plan_has_borrow(plan) { match_pat_judge_at(env, mut s, r, input, t, plan, p.bindings, staged)? }
     let scope = pat_bind_scope(r.scope, p.bindings)
     let yes = s.b.new_block()
     s.b.enter(yes)?
@@ -654,7 +654,7 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
     if inferred { seal_patch(mut s, SealPatch.LetLocal { expr: r.expr.id.to_u32(), local: root }) }
     let rows = ref_rows(plan, p.bindings, yes, at)?
     if fallback is .Some(no) { rows.push(DecisionRow { tests: [], leaf: PatLeaf { to: no } }) }
-    let d = DecisionEnv { root, origin: r.expr, borrow }
+    let d = DecisionEnv { root, origin: r.expr, borrow, arm_use_lo, arm_use_hi: s.b.uses.len() }
     let fuel: u64 = 8192
     s.b.at = dispatch
     pat_tree(env, mut s, d, rows, [], mut fuel)?

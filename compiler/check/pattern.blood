@@ -10,7 +10,9 @@ pub enum PatTestOp { Tag { tag: u64 }, Bits { bits: u64, ty: blood.TyId }, Text 
 pub enum PatCond { Bits { bits: u64, ty: blood.TyId }, Text { value: str, ty: blood.TyId } }
 @derive(Copy)
 pub enum PatInput { View, Consume }
-pub struct PatPlace { path: Vec<VStep>, t: blood.TyId, local: Option<u32> = Option<u32>.None, input: PatInput = PatInput.View, borrow: bool = false }
+@derive(Copy)
+pub enum PatBorrow { None, Linear, View, MixedView }
+pub struct PatPlace { path: Vec<VStep>, t: blood.TyId, local: Option<u32> = .None, input: PatInput = .View, borrow: PatBorrow = .None }
 /// One independently staged leaf operand of a split tuple literal scrutinee.
 /// `path` holds the 0-based tuple field indices from the scrutinee root to this leaf.
 pub struct PatColumn { path: Vec<u32>, local: u32, t: blood.TyId, input: PatInput = PatInput.View, borrow: bool = false }
@@ -117,10 +119,12 @@ pub fn pat_total(env: Env, mut s: State, t: blood.TyId, p: Pat, at: blood.Site) 
     unreachable_arms([Arm { pattern: p.clone(), guarded: false }, Arm { pattern: Pat.Wild, guarded: false }], shape).contains(1)
 }
 
+priv const PAT_MAX_ROWS: u64 = 1024
+
 priv fn pat_product(left: Vec<PatRow>, right: Vec<PatRow>, at: blood.Site) -> Vec<PatRow> fails { blood.Unsupported, blood.Rejected } {
     let out: Vec<PatRow> = []
     for x in left { for y in right {
-        if out.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
+        if out.len() >= PAT_MAX_ROWS { fail gap(at, .Budget) }
         let slots = x.slots.clone()
         for b in y.slots {
             for a in x.slots { if a.name == b.name { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: b.name.clone() }]) } }
@@ -137,31 +141,80 @@ priv fn pat_slot(slots: Vec<PatSlot>, name: str, at: blood.Site) -> PatSlot fail
     for b in slots { if b.name == name { break b.clone() } } else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: name.clone() }]) }
 }
 
-priv fn pat_or(env: Env, mut s: State, alts: Vec<std.meta.Pat>, place: PatPlace, cols: Vec<PatColumn>, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
-    if alts.len() < 2 { fail missing(at, blood.Construct.Malformed) }
-    let rows: Vec<PatRow> = []
-    let shapes: Vec<Pat> = []
-    for p in alts {
-        let part = pat_walk_cols(env, mut s, p, place, cols, at, trail)?
-        let PatPlan { normalized, rows: part_rows } = move part
-        for row in move part_rows {
-            if rows.len() != 0 {
-                let expected = rows[0].slots
-                if expected.len() != row.slots.len() { fail reject(at, blood.Code.UnsupportedPattern, []) }
-                for b in row.slots {
-                    let first = pat_slot(expected, b.name, at)?
-                    expect_same(env, s.b.g.types, first.place.t, b.place.t, Rel.Read, at)?
-                    let first_consume = first.place.input is PatInput.Consume
-                    let cur_consume = b.place.input is PatInput.Consume
-                    if first_consume != cur_consume && (ref_linear(env, mut s, first.place.t, at)? || ref_linear(env, mut s, b.place.t, at)?) {
-                        fail reject(at, blood.Code.LinearCopy, [blood.DiagArg.Word { text: "or-pattern cannot bind linear value `${b.name}` from both an owned and a borrowed part of the scrutinee: split it into separate match arms" }])
-                    }
+priv fn pat_borrow_join(a: PatBorrow, b: PatBorrow) -> PatBorrow {
+    match (a, b) {
+        (.MixedView, _) | (_, .MixedView) => .MixedView
+        (.View, .View) => .View
+        (.View, _) | (_, .View) => .MixedView
+        (.Linear, _) | (_, .Linear) => .Linear
+        (.None, .None) => .None
+    }
+}
+
+priv fn pat_mark_slot_borrow(mut rows: Vec<PatRow>, name: str, borrow: PatBorrow) {
+    for r in mut rows {
+        for slot in mut r.slots {
+            if slot.name == name { slot.place.borrow = pat_borrow_join(slot.place.borrow, borrow) }
+        }
+    }
+}
+
+priv fn pat_or_append(
+    env: Env,
+    mut s: State,
+    mut rows: Vec<PatRow>,
+    mut shapes: Vec<Pat>,
+    move part: PatPlan,
+    at: blood.Site,
+) fails { blood.Unsupported, blood.Rejected } {
+    let PatPlan { normalized, rows: part_rows } = move part
+    for row in move part_rows {
+        if rows.len() != 0 {
+            let expected = rows[0].slots
+            if expected.len() != row.slots.len() { fail reject(at, .UnsupportedPattern, []) }
+            let promote_prior: Vec<(str, PatBorrow)> = []
+            for b in mut row.slots {
+                let first = pat_slot(expected, b.name, at)?
+                expect_same(env, s.b.g.types, first.place.t, b.place.t, .Exact, at)?
+                let first_consume = first.place.input is .Consume
+                let cur_consume = b.place.input is .Consume
+                if first_consume != cur_consume && ref_linear(env, mut s, first.place.t, at)? {
+                    fail reject(at, .LinearCopy, [.Word("or-pattern cannot bind a linear value from both an owned and a borrowed part of the scrutinee: split it into separate arms or tests")])
+                }
+                let joined = pat_borrow_join(first.place.borrow, b.place.borrow)
+                b.place.borrow = joined
+                let changed = match (first.place.borrow, joined) {
+                    (.None, .None) | (.Linear, .Linear) | (.View, .View) | (.MixedView, .MixedView) => false
+                    _ => true
+                }
+                if changed {
+                    promote_prior.push((b.name.clone(), joined))
                 }
             }
-            if rows.len() >= 1024 { fail gap(at, blood.Feature.Budget) }
-            rows.push(move row)
+            for (name, borrow) in promote_prior { pat_mark_slot_borrow(mut rows, name, borrow) }
         }
-        shapes.push(move normalized)
+        if rows.len() >= PAT_MAX_ROWS { fail gap(at, .Budget) }
+        rows.push(move row)
+    }
+    shapes.push(move normalized)
+}
+
+priv fn pat_or(
+    env: Env,
+    mut s: State,
+    alts: Vec<std.meta.Pat>,
+    place: PatPlace,
+    cols: Vec<PatColumn>,
+    at: blood.Site,
+    trail: PatTrail,
+) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
+    if alts.len() < 2 { fail missing(at, .Malformed) }
+    if alts.len() > PAT_MAX_ROWS { fail gap(at, .Budget) }
+    let rows: Vec<PatRow> = Vec.with_capacity(alts.len())
+    let shapes: Vec<Pat> = Vec.with_capacity(alts.len())
+    for p in alts {
+        let part = pat_walk_cols(env, mut s, p, place, cols, at, trail)?
+        pat_or_append(env, mut s, mut rows, mut shapes, move part, at)?
     }
     PatPlan { normalized: Pat.Or { alts: shapes }, rows }
 }
@@ -258,6 +311,11 @@ priv fn pat_enum_struct_error(env: Env, owner: blood.SlotPath, variants: Vec<blo
 
 priv fn pat_nominal_resolved(env: Env, mut s: State, dest: Target, variant: Option<str>, fields: Vec<std.meta.PatField>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
     let t = pat_peel_views(s.b.g.types, place.t, at)?
+    let inner_place = if blood.Ordinal.index(t) != blood.Ordinal.index(place.t) {
+        PatPlace { input: .View, borrow: .View, ..place.clone() }
+    } else {
+        place.clone()
+    }
     let id = blood.Ordinal.index(t)
     let sub: Subst = if dest.sig.generics.len() != 0 {
         if id >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
@@ -268,15 +326,15 @@ priv fn pat_nominal_resolved(env: Env, mut s: State, dest: Target, variant: Opti
     match (dest.sig.node, variant) {
         (blood.SigNode.Enum { variants, .. }, .Some(vname)) => {
             let index: u64 = for k in 0..variants.len() { if variants[k].name == vname { break k } } else { fail agg_variant_miss(env, dest.path, vname, variants, at)? }
-            pat_fields(env, mut s, dest, sub, Ctor.Variant { id, index }, variants[index].fields, fields, place, at, trail)?
+            pat_fields(env, mut s, dest, sub, .Variant { id, index }, variants[index].fields, fields, inner_place, at, trail)?
         }
         (blood.SigNode.Struct { repr: blood.StructRepr.Union, .. }, .None) => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a @repr(C, union) is read one member at a time (`u.i`), never destructured: its members share one set of bytes" }])
         (blood.SigNode.Struct { fields: decl, .. }, .None) => {
-            pat_fields(env, mut s, dest, sub, Ctor.Struct { id }, decl, fields, place, at, trail)?
+            pat_fields(env, mut s, dest, sub, .Struct { id }, decl, fields, inner_place, at, trail)?
         }
         (blood.SigNode.Struct { .. }, .Some(vname)) => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: vname.clone() }])
         (blood.SigNode.Enum { variants, ownership, .. }, .None) => {
-            let no_discard = place.input is PatInput.Consume && ref_linear(env, mut s, place.t, at)?
+            let no_discard = inner_place.input is .Consume && ref_linear(env, mut s, inner_place.t, at)?
             fail pat_enum_struct_error(env, dest.path, variants, ownership, no_discard, at)?
         }
         _ => fail missing(at, blood.Construct.DefKind)
@@ -475,7 +533,7 @@ pub fn pat_walk_cols(env: Env, mut s: State, p: std.meta.Pat, place: PatPlace, c
                     if child.local is Option.None && cols.len() != 0 {
                         if pat_find_col(cols, child.path, true) is .Some(ci) {
                             child.input = cols[ci].input
-                            child.borrow = cols[ci].borrow
+                            child.borrow = if cols[ci].borrow { .Linear } else { .None }
                         }
                     }
                     let part = pat_walk_cols(env, mut s, items[i], child, cols, at, next)?
@@ -498,9 +556,9 @@ priv fn pat_bind_scope(base: Vec<Binding>, extra: Vec<PatBind>) -> Vec<Binding> 
 }
 
 /// Allocates scope bindings for `plan`, forcing `TyNode.View` bindings to `Binder.View`.
-/// Callers with borrowed linear scrutinees or `pat_walk_cols` plans that mark per-column `borrow`
-/// must follow this with `pat_downgrade_linear_views` or `pat_downgrade_borrowed_linear_views` so
-/// scope binders match `pat_leaf_binds`.
+/// Callers with borrowed linear scrutinees, per-column `borrow` plans, or places reached through
+/// a peeled `view` must follow this with `pat_downgrade_borrowed_linear_views` so scope binders
+/// match `pat_leaf_binds`.
 pub fn pat_scope(mut s: State, plan: PatPlan, binder: blood.Binder) -> Pattern {
     let normalized = plan.normalized.clone()
     let bindings: Vec<PatBind> = []
@@ -513,10 +571,19 @@ pub fn pat_scope(mut s: State, plan: PatPlan, binder: blood.Binder) -> Pattern {
     Pattern { normalized, bindings }
 }
 
+pub fn pat_plan_has_borrow(plan: PatPlan) -> bool {
+    for row in plan.rows {
+        for rs in row.slots {
+            if !(rs.place.borrow is .None) { return true }
+        }
+    }
+    false
+}
+
 priv fn pat_slot_borrowed(plan: PatPlan, name: str) -> bool {
     for row in plan.rows {
         for rs in row.slots {
-            if rs.name == name && rs.place.borrow { return true }
+            if rs.name == name && !(rs.place.borrow is .None) { return true }
         }
     }
     false
@@ -532,15 +599,21 @@ priv fn pat_downgrade_if_linear(env: Env, mut s: State, mut binding: Binding, at
 
 /// Matches `pat_leaf_binds` (`v_bind_view`) for borrowed linear bindings without downgrading
 /// non-linear bindings (such as `[Tok]` halves returned by `split_at_mut`).
-pub fn pat_downgrade_linear_views(env: Env, mut s: State, mut bindings: Vec<PatBind>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+priv fn pat_downgrade_linear_views(
+    env: Env,
+    mut s: State,
+    mut bindings: Vec<PatBind>,
+    at: blood.Site,
+) fails { blood.Rejected, blood.Unsupported } {
     for item in mut bindings {
         pat_downgrade_if_linear(env, mut s, mut item.binding, at)?
     }
 }
 
-/// Matches `pat_leaf_binds` (`(d.borrow || b.borrow) && ref_linear(...)`) across both
-/// whole-subject borrows and per-column split-tuple borrows, without downgrading non-linear
-/// bindings.
+/// Downgrades linear scope binders to `Binder.View` across whole-subject borrows, `.Linear`
+/// split-tuple columns, and `.View` places reached through a peeled `view`. Non-linear bindings
+/// keep their scope binder here; `pat_leaf_binds` view-binds them only for `.MixedView` slots
+/// (and guard views).
 pub fn pat_downgrade_borrowed_linear_views(env: Env, mut s: State, plan: PatPlan, borrow: bool, mut bindings: Vec<PatBind>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     if borrow {
         pat_downgrade_linear_views(env, mut s, mut bindings, at)?

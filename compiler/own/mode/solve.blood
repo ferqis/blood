@@ -79,12 +79,21 @@ priv fn mode_join(a: ValMode, b: ValMode) -> ValMode {
     if a == b || b is ValMode.Static { a } else if a is ValMode.Static { b } else { ValMode.Conflict }
 }
 /// A bind out of a computed temp the frame owns moves the payload into the local: the plan
-/// gives the local an owned register and the bind takes it. Only a bind of a lent temp or of a
-/// place borrows.
+/// gives the local an owned register and the bind takes it. Only a bind of a lent temp, a
+/// dereferenced view, or a place borrows.
 @inline
 priv fn mode_bind_moves(g: blood.cfg.Cfg, temp_mode: Vec<ValMode>, site: blood.cfg.UseId) -> bool {
     let pid = g.use_site(site).place
-    g.place_view(pid).root is blood.cfg.Root.Temp { temp } && temp_mode[blood.Ordinal.index(temp)] != ValMode.Lent
+    !own_place_derefs(g, pid) && g.place_view(pid).root is .Temp { temp } && temp_mode[blood.Ordinal.index(temp)] != .Lent
+}
+
+/// Post-solve moving-bind predicate: a non-linear local written by `Op.Bind` (and at most
+/// borrowing `Use.View` or projected `PatternRoot` fills) that settled to `StorageMode.Borrowed`
+/// (for example a mixed owned/borrowed or-pattern) borrows on every bind leaf rather than conflicting.
+@inline
+priv fn mode_bind_moves_local(g: blood.cfg.Cfg, mode: ModeResult, local: blood.LocalId, site: blood.cfg.UseId) -> bool {
+    let li = blood.Ordinal.index(local)
+    !(li < mode.local_storage.len() && mode.local_storage[li] is .Borrowed) && mode_bind_moves(g, mode.temp_mode, site)
 }
 
 @inline
@@ -202,6 +211,7 @@ priv struct ModeFixState {
     priv temp_filled: Vec<bool>
     priv has_own: Vec<bool>
     priv has_lent: Vec<bool>
+    priv bind_or_view: Vec<bool> = []
 }
 
 priv struct ModeFixResult {
@@ -660,7 +670,12 @@ priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Calle
             _ => ()
         }
     }
-    for i in 0..nl { if state.local_mode[i] != state.next_local[i] { state.local_mode[i] = state.next_local[i]; changed = true } }
+    // A non-linear local written by `Op.Bind` (and at most borrowing `Use.View` or projected
+    // `PatternRoot` fills, such as a mixed owned/borrowed or-pattern) normalizes from `ValMode.Conflict` to `ValMode.Lent`.
+    for i in 0..nl {
+        let next: ValMode = if state.next_local[i] == .Conflict && i < state.bind_or_view.len() && state.bind_or_view[i] { .Lent } else { state.next_local[i] }
+        if state.local_mode[i] != next { state.local_mode[i] = next; changed = true }
+    }
     // A join of a view and an empty literal (`if i < n { rows[i] } else { [] }`) is the view:
     // the literal's zero handle needs no drop where the join slot lends.
     for i in 0..nt {
@@ -691,10 +706,71 @@ priv fn mode_propagate_edge_args(g: blood.cfg.Cfg, rpo: RpoCfg, mut temp_mode: V
     changed
 }
 
-/// Iterates join retention, release classification, op transfer, and edge-arg joins to fixpoint.
-priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: CalleeOracle, rpo: RpoCfg, ix: ModeIndex, entry_modes: Vec<ValMode>, mut scan: ModeDemandScan) -> ModeFixResult {
+/// Non-parameter, non-linear locals written solely by pattern bindings (`Op.Bind`, `v_bind_view`
+/// `Use.View` fills, or projected `PatternRoot` slot-bind fills) with at least one `Op.Bind` or
+/// projected `PatternRoot` fill. Whole-root conflicts like `(Msg.Ping, x) | (x, _)` have
+/// `steps.len() == 0` and stay rejected.
+priv fn mode_bind_or_view_locals(g: blood.cfg.Cfg, domains: BodyDomains) -> Vec<bool> {
     let nl = g.locals.rows.len()
     let nt = g.temps.rows.len()
+    let pc = g.header.param_count.to_u64()
+    let view_read = Vec.filled(nt, false)
+    let proj_read = Vec.filled(nt, false)
+    for op in g.ops.rows {
+        if op is .Read { dst, site } {
+            let ti = blood.Ordinal.index(dst)
+            if ti >= nt { continue }
+            let u = g.use_site(site)
+            let pl = g.place_view(u.place)
+            let is_pat_proj = pl.steps.len() > 0 && (match pl.root {
+                .Local { local } => blood.Ordinal.index(local) < nl && g.local_of(local).role is .PatternRoot
+                _ => false
+            })
+            if u.how is .View { view_read[ti] = true }
+            if is_pat_proj { proj_read[ti] = true }
+        }
+    }
+    let has_pat_write = Vec.filled(nl, false)
+    let has_other_fill = Vec.filled(nl, false)
+    for op in g.ops.rows {
+        match op {
+            .Bind { local, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl { has_pat_write[li] = true }
+            }
+            .Fill { dst, src } => {
+                let p = g.place_view(dst)
+                if p.steps.len() == 0 && p.root is .Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    let si = blood.Ordinal.index(src)
+                    if li < nl {
+                        if si < nt && proj_read[si] {
+                            has_pat_write[li] = true
+                        } else if !(si < nt && view_read[si]) {
+                            has_other_fill[li] = true
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    [i >= pc && has_pat_write[i] && !has_other_fill[i] && !domains.type_own[blood.Ordinal.index(g.locals.rows[i].ty)].linear for i in 0..nl]
+}
+
+/// Iterates join retention, release classification, op transfer, and edge-arg joins to fixpoint.
+priv fn mode_solve_fixpoint(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    oracle: CalleeOracle,
+    rpo: RpoCfg,
+    ix: ModeIndex,
+    entry_modes: Vec<ValMode>,
+    mut scan: ModeDemandScan,
+) -> ModeFixResult {
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    let bind_or_view = mode_bind_or_view_locals(g, domains)
     let state = ModeFixState {
         local_mode: entry_modes.clone(),
         temp_mode: Vec.filled(nt, ValMode.Static),
@@ -706,6 +782,7 @@ priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Call
         temp_filled: Vec.filled(nt, false),
         has_own: if ix.tf_dst.len() > 0 { Vec.filled(nt, false) } else { [] },
         has_lent: if ix.tf_dst.len() > 0 { Vec.filled(nt, false) } else { [] },
+        bind_or_view,
     }
     let changed = true
     while changed {

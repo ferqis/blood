@@ -213,6 +213,8 @@ priv fn mode_in_place_locals_of(g: blood.cfg.Cfg, mode: ModeResult, temp_in_plac
                 }
             }
             blood.cfg.Op.Bind { local, site } => {
+                // Use raw `mode_bind_moves` (not `mode_bind_moves_local`): an owned-temp `Op.Bind`
+                // still produces an owned register in `plan_reg_binds`, so the slot cannot become `LendingTemp`.
                 let li = blood.Ordinal.index(local)
                 writes[li] = writes[li].record(!mode_bind_moves(g, mode.temp_mode, site))
             }

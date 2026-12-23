@@ -381,13 +381,13 @@ gain them by deriving or implementing `Eq`/`Ord`, while built-in comparisons sta
 remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`, `x.to_i64()`,
 `x.to_u8()`.
 
-`is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
-`==` for plain value equality) and binds its payload for the true branch:
-`if d is Door.Open { d.since } else { 0 }`, `if x is .Some(v) { v } else { 0 }`, and
-`k is .Left | .Down`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
-caveats:
-- `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
-- Negated `||` patterns that try to bind a payload are rejected.
+`is` tests a pattern (variant, literal/const, nested, `|`, `..`; `==` for value equality)
+and binds on the true branch: `if d is Door.Open { d.since } else { 0 }`,
+`if x is .Some(v) { v } else { 0 }`, `k is .Left | .Down`. Tighter than `??`:
+`(a ?? .None) is .Some(_)`. Caveats:
+- `|` alts bind the same names/exact types; linear binds cannot mix owned/borrowed sources.
+- `if x is .Some(v) && cond` binds `v` in `cond` and body (keep `is` left of `&&`).
+- Negated `is` binds only on `||`'s false edge (`!(v is .A(x) | .B(x)) || ok(x)`); test-only `is` rejects binds.
 - `if mut ... is ...` is unsupported.
 - For `Option<linear T>`, `if expr is .Some(v)` and `while expr is .Some(v)` move fresh temporaries when unmatched variants carry no linear obligation, while `if x is .Some(v)` on a named local borrows unless you write `if move x is .Some(v)`. `let .Some(v) = x else { ... }` consumes an owned local (and fresh temporaries in `v0.0.13`+); nested linear payloads such as `Option<Option<Fd>>` still need `match move x`.
 

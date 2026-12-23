@@ -379,8 +379,19 @@ priv fn v_val_step(s: State, p: u32, k: u64) -> Option<VStep> {
     }
 }
 
-priv fn v_step_one(env: Env, mut s: State, start: blood.cfg.PlaceId, st: VStep) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
-    let place = if v_view_elem(s, s.b.g.place_view(start).ty) is Option.Some(elem) { s.b.step(start, blood.cfg.Step.Deref, elem) } else { start }
+priv fn v_step_one(
+    env: Env,
+    mut s: State,
+    start: blood.cfg.PlaceId,
+    st: VStep,
+) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+    let place = start
+    let peel_left = s.b.g.types.nodes.len()
+    while peel_left > 0 {
+        let .Some(elem) = v_view_elem(s, s.b.g.place_view(place).ty) else { break }
+        place = s.b.step(place, .Deref, elem)
+        peel_left -= 1
+    }
     match st {
         VStep.Field { index, ty } => Option.Some(s.b.step(place, blood.cfg.Step.Field { index }, ty))
         VStep.UnionField { index, ty } => Option.Some(s.b.step(place, blood.cfg.Step.UnionField { index }, ty))

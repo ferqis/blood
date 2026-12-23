@@ -511,9 +511,11 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let dispatch = s.b.at
             let guards_from = s.pat_guards.len()
             let place = PatPlace { path: [], t, input: subject.input }
-            let borrow = subject.columns.len() == 0 && subject.input is PatInput.View && pat_peel_has_linear(env, mut s, t, site(scrutinee))?
-            let has_col_borrow = for c in subject.columns { if c.borrow { break true } } else { false }
-            let has_view = for h in subject.holders { if h.input is PatInput.View { break true } } else { false }
+            let borrow = subject.columns.len() == 0 && subject.input is .View
+                && !pat_owned_affine(env, mut s, scrutinee, t, site(scrutinee))?
+                && pat_peel_has_linear(env, mut s, t, site(scrutinee))?
+            let has_view = for h in subject.holders { if h.input is .View { break true } } else { false }
+            let any_copy_binds = has_view
             let checked: Vec<Arm> = Vec.with_capacity(arms.len())
             let sites: Vec<blood.Site> = Vec.with_capacity(arms.len())
             let rows: Vec<DecisionRow> = Vec.with_capacity(arms.len())
@@ -529,13 +531,17 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
             let discard_all = false
             let some_typed = for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
+            let arm_use_lo = s.b.uses.len()
             let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
             for arm in arms {
                 let plan = pat_walk_cols(env, mut s, arm.pat, place, subject.columns, at, PatTrail { ids: [] })?
                 let p = pat_scope(mut s, plan, blood.Binder.Move)
-                if borrow || has_col_borrow { pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut p.bindings, at)? }
+                pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut p.bindings, at)?
                 // Judged before the arm is written, so a `match` in it over a binding knows what the binding owns.
-                let binds: Vec<MatchCopyBind> = if has_view { match_pat_judge_in(env, mut s, r, scrutinee, t, plan, p.bindings, marks, subject.columns)? } else { [] }
+                let binds: Vec<MatchCopyBind> = if has_view || pat_plan_has_borrow(plan) {
+                    match_pat_judge_in(env, mut s, r, scrutinee, t, plan, p.bindings, marks, subject.columns)?
+                } else { [] }
+                if binds.len() != 0 { any_copy_binds = true }
                 let scope = pat_bind_scope(r.scope, p.bindings)
                 // Each arm is written into blocks of its own: its guard's, then its body's.
                 let block = s.b.new_block()
@@ -599,12 +605,12 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             }
             let col = column_for_arms(env, mut s, t, mut checked, at)?
             match_coverage(env, s, t, col, move checked, sites, at)?
-            let d = DecisionEnv { root, origin: r.expr, columns: subject.columns, borrow }
+            let d = DecisionEnv { root, origin: r.expr, columns: subject.columns, borrow, arm_use_lo, arm_use_hi: s.b.uses.len() }
             // The tree takes about one step per row (a failed test or guard goes on in a loop),
             // so its budget grows with the rows rather than capping a long match.
             let fuel: u64 = 8192 + 4 * rows.len()
             s.b.at = dispatch
-            pat_tree_rows(env, mut s, d, move rows, [], mut fuel)?
+            pat_tree_owned(env, mut s, d, move rows, [], mut fuel)?
             s.b.at = Option.None
             pat_close_guards(env, mut s, guards_from, r.expr)?
             s.pat_guards.truncate(guards_from)
@@ -622,7 +628,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
             }
             let joined = v_join_ends(env, mut s, ends, join, r.expr)?
             // Checked once every dot, call and local type in the arms settles (match_copy_drain).
-            if has_view { match_copy_queue(mut s, scrutinee, move drafts, arms) }
+            if any_copy_binds { match_copy_queue(mut s, scrutinee, move drafts, arms) }
             joined
         }
         _ => fail missing(at, blood.Construct.Malformed)

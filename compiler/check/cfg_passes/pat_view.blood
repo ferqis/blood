@@ -813,9 +813,12 @@ priv fn pat_view_scan(env: Env, g: blood.cfg.Cfg, types: blood.Types, protected:
                         }
                         blood.cfg.Root.Temp { temp } => {
                             // `mode_bind_moves` ignores `u.how` (`pat_leaf_binds` emits `Use.View`) and moves
-                            // whenever the source temp is not `ValMode.Lent`.
+                            // whenever the source temp is not `ValMode.Lent` and the place crosses no `Step.Deref`.
                             let ti = blood.Ordinal.index(temp)
-                            if !temp_wants_own[ti] && !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[ti] = true; own_ch = true }
+                            if !pl.steps.any(|st| st is .Deref) && !temp_wants_own[ti] && !pat_view_is_trivial_copy(types, g.temp_ty(temp)) {
+                                temp_wants_own[ti] = true
+                                own_ch = true
+                            }
                         }
                         _ => ()
                     }

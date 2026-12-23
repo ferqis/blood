@@ -170,6 +170,7 @@ priv struct PlanRegCtx {
     priv flow: view FlowResult
     priv facts: view blood.Facts
     priv lent_views: view Vec<bool>
+    priv type_own: view Vec<TypeOwn>
     priv view_return: bool
 }
 
@@ -224,6 +225,12 @@ priv fn plan_reg_temp_own(ctx: PlanRegCtx, env: blood.cfg.WriteEnv, ret_temps: V
                                 di < extracting.len() && !extracting[di]
                             } else if plan_staged_borrow_shape(ctx.g, env, i, pid, mut memo) is Option.Some {
                                 if used.len() == 0 { used = plan_used_temps(ctx.g) }
+                                if di < used.len() && used[di] {
+                                    let pty = blood.Ordinal.index(ctx.g.place_view(pid).ty)
+                                    if pty < ctx.type_own.len() && ctx.type_own[pty].linear {
+                                        fail own_ownership_gap(ctx.g.op_site(blood.Ordinal.of(i)), .CopyOutlived, .None)
+                                    }
+                                }
                                 di < used.len() && !used[di]
                             } else { false }
                         if source_ok {
@@ -332,7 +339,15 @@ priv fn plan_reg_binds(ctx: PlanRegCtx, local_loans: Vec<u32>, mut loan_idx: Pla
                     } else { false }
                     match local_loan {
                         .Some(value) if can_borrow => blood.cfg.TempOwn.Borrowed { loan: value }
-                        _ => blood.cfg.TempOwn.Owned
+                        _ => {
+                            let pid = ctx.g.use_site(site).place
+                            let pty = blood.Ordinal.index(ctx.g.place_view(pid).ty)
+                            if release is .Read && pty < ctx.type_own.len() && ctx.type_own[pty].linear
+                                && plan_staged_borrow_shape(ctx.g, env, i, pid, mut memo) is .Some(_) {
+                                fail own_ownership_gap(ctx.g.op_site(oi), .CopyOutlived, ctx.g.locals.rows[l_idx].pres_local)
+                            }
+                            .Owned
+                        }
                     }
                 }
                 .None => if release is blood.Release.Take { blood.cfg.TempOwn.Owned } else {

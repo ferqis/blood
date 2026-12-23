@@ -70,35 +70,218 @@ priv fn plan_call_arg_loan(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec
 
 /// Whether every loan the verifier gives `temp`'s defining call is one the source checker sees:
 /// `own_call_input_loans` reads a call's result as borrowing each place it passes that could lend
-/// to it, and the loans each argument carries, while the checker borrows only what the callee's
-/// `from` names (`first(x, y)` of `-> view S from { x }` lends `x` alone). A read borrowed
-/// through the result, kept past a write of `y`, would then fail `OwnRule.LenderKilled`. So
-/// every argument is a plain `Scalar` or `Unit` passed other than `mut` (`plan_loan_free_bits`),
-/// or a place whose loans the checker sees (`plan_site_lends_seen`). Anything else fails closed:
-/// an indirect, extern or loaded call, a call with evidence, and every intrinsic, whose BIR op
-/// attributes loans by its own rule.
-priv fn plan_view_def_loans_safe(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, temp: blood.cfg.TempId) -> bool {
+/// to it, while the checker borrows only what the callee's `from` names (`first(x, y)` of
+/// `-> view S from { x }` lends `x` alone). A read borrowed through the result, kept past a write
+/// of `y`, would then fail `OwnRule.LenderKilled`. Every argument must therefore be loan-free bits
+/// passed non-`mut` (`plan_loan_free_bits`), or a standing `view` parameter (`plan_site_lends_seen`).
+priv fn plan_view_def_loans_safe(
+    env: blood.cfg.WriteEnv,
+    g: blood.cfg.Cfg,
+    drops: Vec<blood.cfg.Drop>,
+    defs: Vec<Option<blood.cfg.OpId>>,
+    temp: blood.cfg.TempId,
+) -> bool {
     let ti = blood.Ordinal.index(temp)
     if ti >= defs.len() { return false }
     let def_oi = defs[ti] ?? return false
-    let blood.cfg.Op.Call { callee, args, evidence, conventions } = g.op_view(def_oi) else { return false }
+    let .Call { callee, args, evidence, conventions } = g.op_view(def_oi) else { return false }
     if !plan_call_header_loans_ok(env, def_oi, callee, args, evidence, conventions) { return false }
     for j in 0..args.len() {
-        if !(plan_call_arg_loan(env, g, drops, args[j], conventions[j]) is CallArgLoan.Seen) { return false }
+        if !(plan_call_arg_loan(env, g, drops, args[j], conventions[j]) is .Seen) { return false }
     }
     true
 }
 
-/// Per temp, whether it is a computed thin shared view (`plan_is_thin_shared_view`) whose call
-/// lends only what the source checker sees (`plan_view_def_loans_safe`): a read through its
-/// `Deref` may then borrow the viewed storage in place (`plan_borrowed_place`,
-/// `plan_staged_shared_view_deref`).
-priv fn plan_lent_views(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>) -> Vec<bool> {
-    let out = Vec.filled(g.temps.rows.len(), false)
-    for ti in 0..out.len() {
+/// Linear-time (`O(ops + temps + locals)`) taint propagation over `g`, built lazily only when a
+/// function has at least one `Op.Read`-defined thin shared `view` temp. Marks a temp clean iff
+/// every reaching value along `Read`, `Make`, `Fill`, and `Bind` originates solely from unwritten
+/// `view`/`move` parameters or loan-free bits, with no intervening call, intrinsic, indexed place,
+/// mutable call/intrinsic argument, or non-`View` closure capture.
+priv fn plan_read_views_clean(
+    env: blood.cfg.WriteEnv,
+    g: blood.cfg.Cfg,
+    defs: Vec<Option<blood.cfg.OpId>>,
+) -> Vec<bool> {
+    let nt = g.temps.rows.len()
+    let nl = g.locals.rows.len()
+    let pc = g.header.param_count.to_u64()
+    let tainted_t = Vec.filled(nt, false)
+    let tainted_l = Vec.filled(nl, false)
+    let writers: Vec<u32> = Vec.filled(nl, 0)
+    let t_to_t: Vec<Vec<u32>> = Vec.filled(nt, [])
+    let t_to_l: Vec<Vec<u32>> = Vec.filled(nt, [])
+    let l_to_t: Vec<Vec<u32>> = Vec.filled(nl, [])
+    let l_to_l: Vec<Vec<u32>> = Vec.filled(nl, [])
+    for ti in 0..nt {
+        let def_oi: Option<blood.cfg.OpId> = if ti < defs.len() { defs[ti] } else { .None }
+        let .Some(oi) = def_oi else { tainted_t[ti] = true; continue }
+        match g.op_view(oi) {
+            .Read { site } => {
+                let pl = g.place_view(g.use_site(site).place)
+                if pl.indexes() {
+                    tainted_t[ti] = true
+                } else {
+                    match pl.root {
+                        .Temp { temp: src } => {
+                            let si = blood.Ordinal.index(src)
+                            if si < nt { t_to_t[si].push(ti.to_u32()) } else { tainted_t[ti] = true }
+                        }
+                        .Local { local } => {
+                            let li = blood.Ordinal.index(local)
+                            if li < nl { l_to_t[li].push(ti.to_u32()) } else { tainted_t[ti] = true }
+                        }
+                        _ => tainted_t[ti] = true
+                    }
+                }
+            }
+            .Make { parts, .. } => {
+                for part in parts {
+                    if plan_loan_free_bits(env, g.temp_ty(part)) { continue }
+                    let si = blood.Ordinal.index(part)
+                    if si < nt { t_to_t[si].push(ti.to_u32()) } else { tainted_t[ti] = true }
+                }
+            }
+            .Pure => ()
+            _ => tainted_t[ti] = true
+        }
+    }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            .Fill { dst, src } => {
+                let dp = g.place_view(dst)
+                if dp.root is .Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    if li < nl {
+                        writers[li] += 1
+                        if dp.indexes() {
+                            tainted_l[li] = true
+                        } else if !plan_loan_free_bits(env, g.temp_ty(src)) {
+                            let si = blood.Ordinal.index(src)
+                            if si < nt { t_to_l[si].push(li.to_u32()) } else { tainted_l[li] = true }
+                        }
+                    }
+                }
+            }
+            .Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl {
+                    writers[li] += 1
+                    let bp = g.place_view(g.use_site(site).place)
+                    if bp.indexes() {
+                        tainted_l[li] = true
+                    } else {
+                        match bp.root {
+                            .Temp { temp: src } => {
+                                let si = blood.Ordinal.index(src)
+                                if si < nt { t_to_l[si].push(li.to_u32()) } else { tainted_l[li] = true }
+                            }
+                            .Local { local: bl } => {
+                                let bi = blood.Ordinal.index(bl)
+                                if bi < nl { l_to_l[bi].push(li.to_u32()) } else { tainted_l[li] = true }
+                            }
+                            _ => tainted_l[li] = true
+                        }
+                    }
+                }
+            }
+            .Call { args, conventions, .. } => {
+                for j in 0..args.len() {
+                    if j < conventions.len() && conventions[j] is .Mut && args[j] is .Site { site } {
+                        if g.place_view(g.use_site(site).place).root is .Local { local } {
+                            let li = blood.Ordinal.index(local)
+                            if li < nl { tainted_l[li] = true }
+                        }
+                    }
+                }
+            }
+            .Intrinsic { args, .. } => {
+                for arg in args {
+                    if arg is .Site { site } && g.use_site(site).how is .Mut {
+                        if g.place_view(g.use_site(site).place).root is .Local { local } {
+                            let li = blood.Ordinal.index(local)
+                            if li < nl { tainted_l[li] = true }
+                        }
+                    }
+                }
+            }
+            .Closure { captures, .. } => {
+                for site in captures {
+                    let u = g.use_site(site)
+                    if !(u.how is .View) && g.place_view(u.place).root is .Local { local } {
+                        let li = blood.Ordinal.index(local)
+                        if li < nl { tainted_l[li] = true }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for li in 0..nl {
+        if li < pc {
+            if writers[li] != 0 || !(g.locals.rows[li].binder is .View | .Move) { tainted_l[li] = true }
+        } else if writers[li] == 0 {
+            tainted_l[li] = true
+        }
+    }
+    let work_t: Vec<u32> = [ti.to_u32() for ti in 0..nt if tainted_t[ti]]
+    let work_l: Vec<u32> = [li.to_u32() for li in 0..nl if tainted_l[li]]
+    while work_t.len() != 0 || work_l.len() != 0 {
+        while work_t.len() != 0 {
+            let ti = (work_t.pop() ?? break).to_u64()
+            for dst in t_to_t[ti] {
+                let di = dst.to_u64()
+                if !tainted_t[di] { tainted_t[di] = true; work_t.push(dst) }
+            }
+            for dst in t_to_l[ti] {
+                let di = dst.to_u64()
+                if !tainted_l[di] { tainted_l[di] = true; work_l.push(dst) }
+            }
+        }
+        while work_l.len() != 0 {
+            let li = (work_l.pop() ?? break).to_u64()
+            for dst in l_to_t[li] {
+                let di = dst.to_u64()
+                if !tainted_t[di] { tainted_t[di] = true; work_t.push(dst) }
+            }
+            for dst in l_to_l[li] {
+                let di = dst.to_u64()
+                if !tainted_l[di] { tainted_l[di] = true; work_l.push(dst) }
+            }
+        }
+    }
+    [!tainted_t[ti] for ti in 0..nt]
+}
+
+/// Per temp, whether it is a computed thin shared view (`plan_is_thin_shared_view`) whose defining
+/// call (`plan_view_def_loans_safe`) or read chain (`plan_read_views_clean`) lends only what the
+/// source checker sees: a read through its `Deref` may then borrow the viewed storage in place
+/// (`plan_borrowed_place`, `plan_staged_shared_view_deref`).
+priv fn plan_lent_views(
+    env: blood.cfg.WriteEnv,
+    g: blood.cfg.Cfg,
+    drops: Vec<blood.cfg.Drop>,
+    defs: Vec<Option<blood.cfg.OpId>>,
+) -> Vec<bool> {
+    let nt = g.temps.rows.len()
+    let out = Vec.filled(nt, false)
+    let has_read_view = false
+    for ti in 0..nt {
         if !plan_is_thin_shared_view(env, g.temps.rows[ti]) { continue }
         let temp: blood.cfg.TempId = blood.Ordinal.of(ti)
-        out[ti] = plan_view_def_loans_safe(env, g, drops, defs, temp)
+        if plan_view_def_loans_safe(env, g, drops, defs, temp) {
+            out[ti] = true
+        } else if ti < defs.len() && defs[ti] is .Some(oi) && g.op_view(oi) is .Read {
+            has_read_view = true
+        }
+    }
+    if has_read_view {
+        let clean = plan_read_views_clean(env, g, defs)
+        for ti in 0..nt {
+            if !out[ti] && plan_is_thin_shared_view(env, g.temps.rows[ti])
+                && ti < defs.len() && defs[ti] is .Some(oi) && g.op_view(oi) is .Read {
+                out[ti] = clean[ti]
+            }
+        }
     }
     out
 }

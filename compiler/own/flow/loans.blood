@@ -231,7 +231,7 @@ priv fn flow_seed_storage_tree_loans(g: blood.cfg.Cfg, d: BodyDomains, m: ModeRe
             (blood.cfg.Root.Temp { temp: dst }, site)
         }
         blood.cfg.Op.Bind { local, site, .. } => {
-            if mode_bind_moves(g, m.temp_mode, site) { return }
+            if mode_bind_moves_local(g, m, local, site) { return }
             let ty = g.locals.rows[blood.Ordinal.index(local)].ty
             if !flow_bind_closure_keep(d, ty, d.type_own[blood.Ordinal.index(ty)], g.uses.rows[blood.Ordinal.index(site)].how) { return }
             (blood.cfg.Root.Local { local }, site)
@@ -281,10 +281,10 @@ priv fn flow_seed_storage_tree_loans(g: blood.cfg.Cfg, d: BodyDomains, m: ModeRe
 /// A call can return a fresh environment with no origin row: give each returned closure
 /// its own identity, independent of the captured loans the summary may also forward.
 priv fn flow_seed_closure_slots(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, mut loans: LoanTable, id: blood.cfg.OpId) {
-    let (root, read) = match g.ops.rows[blood.Ordinal.index(id)] {
+    let (root, read): (blood.cfg.Root, Option<blood.cfg.UseId>) = match g.ops.rows[blood.Ordinal.index(id)] {
         blood.cfg.Op.Call { dst } => (blood.cfg.Root.Temp { temp: dst }, Option<blood.cfg.UseId>.None)
         blood.cfg.Op.Read { dst, site } => (blood.cfg.Root.Temp { temp: dst }, Option.Some(site))
-        blood.cfg.Op.Bind { local, site } if !mode_bind_moves(g, m.temp_mode, site) => (blood.cfg.Root.Local { local }, Option.Some(site))
+        .Bind { local, site } if !mode_bind_moves_local(g, m, local, site) => (.Local { local }, .Some(site))
         _ => return
     }
     let into = flow_root(d, root) ?? return
@@ -598,7 +598,7 @@ priv fn flow_seed_frame_loans(ctx: FlowLoanCtx, mut loans: LoanTable) {
         let id: blood.cfg.OpId = blood.Ordinal.of(oi)
         match ctx.g.ops.rows[oi] {
             blood.cfg.Op.Bind { local, site } => {
-                if type_has_scope_frame(ctx.d, ctx.g.local_of(local).ty) && !mode_bind_moves(ctx.g, ctx.m.temp_mode, site) {
+                if type_has_scope_frame(ctx.d, ctx.g.local_of(local).ty) && !mode_bind_moves_local(ctx.g, ctx.m, local, site) {
                     if flow_root(ctx.d, blood.cfg.Root.Local { local }) is Option.Some(into) {
                         flow_seed_frame_aliases(ctx.g, ctx.d, ctx.m, mut loans, id, into, site, mut frame_aliases)
                     }

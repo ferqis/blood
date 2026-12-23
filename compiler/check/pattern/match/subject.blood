@@ -139,7 +139,7 @@ priv fn pat_subject_split(env: Env, mut s: State, r: Request, e: std.meta.Expr, 
     let opened = input is .Consume && !has_wild && pats.len() > 0 && (for p in pats { if !pat_opens(env.d.pats, p, PatTrail { ids: [] }) { break false } } else { true })
     let exit: blood.PatternExit = if opened { .Apart } else { .Whole }
     let (holder, root_ty) = pat_stage_holder(env, mut s, value, vt, input, pats, exit)?
-    let borrow = input is .View && pat_peel_has_linear(env, mut s, root_ty, leaf_at)?
+    let borrow = input is .View && !pat_owned_affine(env, mut s, e, root_ty, leaf_at)? && pat_peel_has_linear(env, mut s, root_ty, leaf_at)?
     let arg = v_operand(mut s, m, holder.value)?
     if !last && arg.gap is .None && !s.b.is_dead()
         && linear
@@ -300,6 +300,21 @@ pub fn pat_borrowed_place(s: State, value: u32) -> bool {
             _ => break false
         }
     }
+}
+
+/// Whether `e` hands over an owned non-linear, non-`view` value whole (explicit `move`, fresh
+/// expression, or proven owned join), so its own affine payloads may move while linear referents
+/// behind a `view` field remain protected by per-slot `PatBorrow.View`.
+pub fn pat_owned_affine(
+    env: Env,
+    mut s: State,
+    e: std.meta.Expr,
+    t: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if pat_node(s.b.g.types, t, at)? is .View || ref_linear(env, mut s, t, at)? { return false }
+    e.id < env.d.exprs.len()
+        && (env.d.exprs[e.id] is .Move || pat_fresh(env.d, e) || pat_owned_temp(env.d, e, 0))
 }
 
 pub fn pat_expr_owned(env: Env, s: State, r: Request, input: std.meta.Expr) -> bool fails { blood.Rejected, blood.Unsupported } {

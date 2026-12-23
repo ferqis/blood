@@ -2087,7 +2087,8 @@ test "plan_boundary_kinds batches lending untakes and PlanStrViewIndex handles l
     let ms = pt_empty_mode([])
     let fls = pt_empty_flow(pt_empty_loans(), 0u32)
     let lvs: Vec<bool> = []
-    let rctx = PlanRegCtx { g: gs, mode: ms, flow: fls, facts: fs, lent_views: lvs, view_return: true }
+    let empty_type_own: Vec<TypeOwn> = []
+    let rctx = PlanRegCtx { g: gs, mode: ms, flow: fls, facts: fs, lent_views: lvs, type_own: empty_type_own, view_return: true }
     let lidx = PlanLoanIndex {}
     let memos = compiler.abi_memo(envs.module)
     let no_flags = Vec.filled(gs.temps.rows.len(), false)

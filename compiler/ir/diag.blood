@@ -269,7 +269,7 @@ pub fn diag_fix(d: Diag) -> str {
         Code.InternalError => fix_unless_site(d, "a compiler invariant broke, not your program: report it with this definition (`blood check <symbol>` shows it alone), and leave the line itself alone")
         Code.UnsupportedDefKind => fix_unless_site(d, "that definition kind cannot stand here: use a `fn`, `const`, `type` or `layer` (a `test` is not callable, and `needs` lives on a `fn` or a layer op)")
         Code.UnsupportedType => fix_unless_site(d, "this position cannot take that type: use a scalar, a `struct` or `enum`, `[T]`, `Vec<T>`, `buf` or `str`, or move the value into a `struct` that holds it")
-        Code.UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }`, or a `match` for alternatives (`.A(v) | .B(v)`). A float has no pattern: compare it with `==` or `<`")
+        .UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }`; alternatives must bind the same names at the same types (`if x is .A(v) | .B(v) { .. }`). A float has no pattern: compare it with `==` or `<`")
         Code.InvalidIntrinsicSignature => fix_unless_site(d, "an intrinsic must keep its own signature and live in `std`: copy the declared shape exactly, and call it from the `std` definition that owns it")
         Code.TypeMismatch => match fix_word(d, 0) {
             Option.Some { value: w } => w
@@ -679,7 +679,7 @@ priv const PARTIAL_GAPS: [PartialGapRow; 7] = [
     PartialGapRow { gap: PartialGap.ElementMoved, body: "the element was already moved out, so there is nothing to store over — store each element once, and read it through a view afterwards" },
     PartialGapRow { gap: PartialGap.NestedPrefix, body: "a parent of this field was moved out or is only partly live, and a nested write needs every parent full — fill the parent first, or write the whole parent" },
     PartialGapRow { gap: PartialGap.ReplaceState, body: "this field is moved on one branch and live on another, so replacing it has no one old value to drop — move it on both branches, or refill it before overwriting" },
-    PartialGapRow { gap: PartialGap.CopyOutlived, body: "a view into this value outlives the copy of it made here — where branches meet (`if`, `match`, `??`), take the view inside each one; open a nested pattern one layer at a time; otherwise name the value it is read from with a `let`" },
+    PartialGapRow { gap: .CopyOutlived, body: "a view into this value cannot borrow in place here (it outlives the copy or needs a proven-clean source) — where branches meet (`if`, `match`, `??`), take the view inside each one; open a nested pattern one layer at a time; otherwise name the value it is read from with a `let`" },
 ]
 
 /// Wire code (`1..=7`, append-only) for a `PartialGap` with no local (upper bytes zero).

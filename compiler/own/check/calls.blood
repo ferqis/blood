@@ -989,7 +989,7 @@ priv fn check_use(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, site:
     // consumer is the call, so it never materializes a snapshot of the cell.
     if own.inline_cell && !take && ctx.mode.rpo.use_consumer[ui] == id && (match ctx.g.ops.rows[blood.Ordinal.index(id)] {
         blood.cfg.Op.Read { dst } => ctx.domains.type_own[blood.Ordinal.index(ctx.g.temp_ty(dst))].inline_cell
-        blood.cfg.Op.Bind => !mode_bind_moves(ctx.g, ctx.mode.temp_mode, site)
+        .Bind { local, .. } => !mode_bind_moves_local(ctx.g, ctx.mode, local, site)
         _ => false
     }) {
         check_note(ctx.g, mut out, id, blood.Code.NotCopyable, .Some(path), ctx.domains)

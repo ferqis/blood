@@ -177,6 +177,8 @@ priv fn ris_check_rejected(src: str) -> blood.Diag fails { blood.Unsupported } {
 
 priv const RIS_STD: str = """
 namespace std.text;
+pub fn std.text.byte(s: str, i: u64) -> u8 = @intrinsic("str_byte")
+pub fn std.text.len(s: str) -> u64 = @intrinsic("str_len")
 pub fn std.text.concat(a: str, b: str) -> str = @intrinsic("str_concat");
 pub fn std.text.push(mut s: str, x: str) = @intrinsic("str_push");
 namespace std.test;
@@ -678,4 +680,1865 @@ test "ref_is_plan accepts direct Bool, U64, I64, Str literal nodes and keeps Wil
         _ => ?
     }
     assert mixed_plan_msg == "rejected invalid_operator: found `u64`; $REF_IS_BIND_HINT"
+}
+
+priv const RIS_OR_PRELUDE: str = """
+namespace app
+
+priv enum Value {
+    Text(str)
+    Code(str)
+    Number(u64)
+}
+
+priv enum Flag {
+    Yes
+    No
+}
+
+priv linear struct LinTok { tag: u64 }
+priv struct StrHolder { s: str }
+priv struct NumHolder { n: u64 }
+
+priv fn close_tok(move t: LinTok) -> u64 {
+    let LinTok { tag } = move t
+    tag
+}
+
+priv fn heap_str(a: str, b: str) -> str { std.text.concat(a, b) }
+priv fn first_byte(s: str) -> u8 { if s.len() == 0 { 0 } else { std.text.byte(s, 0) } }
+priv fn last_byte(s: str) -> u8 { if s.len() == 0 { 0 } else { std.text.byte(s, s.len() - 1) } }
+priv fn take_str_pair(move s: str) -> (u64, u8) { (s.len(), last_byte(s)) }
+priv fn pair_eq(a: (u64, u8), b: (u64, u8)) -> bool { a.0 == b.0 && a.1 == b.1 }
+priv fn bit(ok: bool, shift: u64) -> u64 {
+    let one: u64 = 1
+    if ok { one << shift } else { 0 }
+}
+"""
+
+test "or-patterns in is bind shared payloads across if, while, guards, moves, and linear temps" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum Tri { A(str), B(str), C(str), Empty }
+priv enum RecordMsg { Info { msg: str, code: u64 }, Warn { code: u64, msg: str }, Quiet }
+priv enum Outer { Some(Value), None }
+priv struct LinHolder { item: LinTok }
+priv enum LinChoice { Left(LinTok), Right(LinTok), Empty }
+priv enum BorrowedChoice { Left(view LinHolder), Right(view LinHolder), Empty }
+
+priv fn mk_lin(k: u64) -> LinChoice {
+    if k == 0 { .Left(LinTok { tag: 7 }) }
+    else if k == 1 { .Right(LinTok { tag: 9 }) }
+    else { .Empty }
+}
+
+priv fn by_lin_view(lc: LinChoice) -> u64 {
+    if lc is .Left(tok) | .Right(tok) { tok.tag } else { 0 }
+}
+
+priv fn by_borrowed_holder(move c: BorrowedChoice) -> u64 {
+    if move c is .Left(LinHolder { item: tok }) | .Right(LinHolder { item: tok }) { tok.tag } else { 0 }
+}
+
+priv fn by_match(v: Value) -> (u64, u8) {
+    match v {
+        .Text(s) | .Code(s) => (s.len(), last_byte(s)),
+        .Number(_) => (0, 0),
+    }
+}
+
+priv fn by_let(v: Value) -> (u64, u8) {
+    let .Text(s) | .Code(s) = v else { return (0, 0) }
+    (s.len(), last_byte(s))
+}
+
+priv fn by_is(v: Value) -> (u64, u8) {
+    if v is .Text(s) | .Code(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+
+priv fn by_is_move(move v: Value) -> str {
+    if move v is .Text(s) | .Code(s) { s } else { "" }
+}
+
+priv fn by_is_move_guard(move v: Value) -> str {
+    if move v is .Text(s) | .Code(s) && s.len() > 28 { s } else { "" }
+}
+
+priv fn by_is_guard(v: Value) -> u64 {
+    if v is .Text(s) | .Code(s) && s.len() > 25 { s.len() + 10 } else { 0 }
+}
+
+priv fn by_is_pair_guard(a: Value, b: Value) -> u64 {
+    if a is .Text(x) | .Code(x) && b is .Text(y) | .Code(y) && x.len() == y.len() { x.len() + y.len() } else { 0 }
+}
+
+priv fn by_else_if(a: Value, b: Value) -> u64 {
+    if a is .Text(s) | .Code(s) { s.len() }
+    else if b is .Text(s) | .Code(s) { s.len() + 100 }
+    else { 0 }
+}
+
+priv fn by_is_negated_or(v: Value) -> bool {
+    !(v is .Text(s) | .Code(s)) || s.len() == 2
+}
+
+priv fn by_while(mut cur: Value) -> u64 {
+    let acc: u64 = 0
+    while cur is .Text(s) | .Code(s) {
+        let n = s.len()
+        acc += n
+        cur = if n > 26 { .Code(heap_str("heap_loop_step_", "second_part")) } else { .Number(9) }
+    }
+    acc
+}
+
+priv fn by_while_guarded(mut cur: Value) -> u64 {
+    let acc: u64 = 0
+    while cur is .Text(s) | .Code(s) && s.len() > 1 {
+        let n = s.len()
+        acc += n
+        cur = .Text("z")
+    }
+    acc
+}
+
+priv fn by_three(t: Tri) -> (u64, u8) {
+    if t is .A(s) | .B(s) | .C(s) { (s.len(), first_byte(s)) } else { (99, 0) }
+}
+
+priv fn by_struct_variants(r: RecordMsg) -> (u64, u8) {
+    if r is .Info { msg, code } | .Warn { code, msg } && msg.len() > 0 { (code + msg.len(), last_byte(msg)) } else { (0, 0) }
+}
+
+priv fn by_nested(o: Outer) -> (u64, u8) {
+    if o is .Some(.Text(s) | .Code(s)) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+
+pub fn entry() -> u64 {
+    let acc: u64 = 0
+    let t1: Value = .Text(heap_str("heap_owned_text_", "payload_alpha"))
+    let c1: Value = .Code(heap_str("heap_owned_code_", "payload_beta"))
+    let n1: Value = .Number(1)
+    let want_t1: (u64, u8) = (29, 'a')
+    let want_c1: (u64, u8) = (28, 'a')
+    let want_zero: (u64, u8) = (0, 0)
+
+    acc |= bit(pair_eq(by_match(t1), want_t1) && pair_eq(by_match(c1), want_c1) && pair_eq(by_match(n1), want_zero), 0)
+    acc |= bit(pair_eq(by_let(t1), want_t1) && pair_eq(by_let(c1), want_c1) && pair_eq(by_let(n1), want_zero), 1)
+    acc |= bit(pair_eq(by_is(t1), want_t1) && pair_eq(by_is(c1), want_c1) && pair_eq(by_is(n1), want_zero), 2)
+
+    let local_hit: (u64, u8) = if t1 is .Text(s) | .Code(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+    acc |= bit(pair_eq(local_hit, want_t1) && pair_eq(by_is(t1), want_t1), 3)
+
+    let mt = by_is_move(move t1)
+    let mc = by_is_move(move c1)
+    let mn = by_is_move(.Number(3))
+    let mg_hit = by_is_move_guard(.Text(heap_str("heap_owned_guard_", "passing_text")))
+    let mg_short = by_is_move_guard(.Code(heap_str("heap_owned_guard_", "short_fail")))
+    let mg_miss = by_is_move_guard(.Number(4))
+    let miss_owned: Tri = .C(heap_str("heap_owned_unmatched_", "drop_me_now"))
+    let miss_res = if move miss_owned is .A(s) | .B(s) { s.len() } else { 77 }
+    acc |= bit(
+        mt.len() == 29 && first_byte(mt) == 'h' && last_byte(mt) == 'a'
+        && mc.len() == 28 && std.text.byte(mc, 11) == 'c' && last_byte(mc) == 'a'
+        && mn.len() == 0 && mg_hit.len() == 29 && last_byte(mg_hit) == 't'
+        && mg_short.len() == 0 && mg_miss.len() == 0 && miss_res == 77,
+        4
+    )
+
+    acc |= bit(
+        by_is_guard(.Text(heap_str("heap_owned_long_", "guarded_str"))) == 37
+        && by_is_guard(.Code("ab")) == 0 && by_is_guard(.Number(5)) == 0
+        && by_is_pair_guard(.Text("ab"), .Code("cd")) == 4 && by_is_pair_guard(.Text("abc"), .Code("cd")) == 0
+        && by_else_if(.Code("abc"), .Text("z")) == 3 && by_else_if(.Number(0), .Code("xy")) == 102 && by_else_if(.Number(0), .Number(1)) == 0
+        && by_is_negated_or(.Code("ab")) && !by_is_negated_or(.Text("abcd")) && by_is_negated_or(.Number(1)),
+        5
+    )
+
+    let w1: Value = .Text(heap_str("heap_while_first_", "iteration_x"))
+    let w2: Value = .Code(heap_str("heap_while_guard_", "single_run"))
+    acc |= bit(by_while(mut w1) == 54 && w1 is .Number(9) && by_while_guarded(mut w2) == 27, 6)
+
+    acc |= bit(
+        pair_eq(by_three(.A(heap_str("alpha_heap_branch_", "variant_1"))), (27, 'a'))
+        && pair_eq(by_three(.B(heap_str("bravo_heap_branch_", "variant_22"))), (28, 'b'))
+        && pair_eq(by_three(.C(heap_str("charlie_heap_branch_", "variant_333"))), (31, 'c'))
+        && pair_eq(by_three(.Empty), (99, 0)),
+        7
+    )
+    acc |= bit(
+        pair_eq(by_struct_variants(.Info { msg: heap_str("heap_info_message_", "payload_i"), code: 10 }), (37, 'i'))
+        && pair_eq(by_struct_variants(.Warn { code: 20, msg: heap_str("heap_warn_message_", "payload_w") }), (47, 'w'))
+        && pair_eq(by_struct_variants(.Info { msg: "", code: 10 }), want_zero)
+        && pair_eq(by_struct_variants(.Quiet), want_zero),
+        8
+    )
+    acc |= bit(
+        pair_eq(by_nested(.Some(.Text(heap_str("heap_nested_text_", "branch_x")))), (25, 'x'))
+        && pair_eq(by_nested(.Some(.Code(heap_str("heap_nested_code_", "branch_yy")))), (26, 'y'))
+        && pair_eq(by_nested(.Some(.Number(1))), want_zero) && pair_eq(by_nested(.None), want_zero),
+        9
+    )
+
+    let l0 = if mk_lin(0) is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 0 }
+    let l1 = if mk_lin(1) is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 0 }
+    let l2 = if mk_lin(2) is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 5 }
+    let held0 = mk_lin(0)
+    let held1 = mk_lin(1)
+    let held2 = mk_lin(2)
+    let v0 = by_lin_view(held0)
+    let v1 = by_lin_view(held1)
+    let v2 = by_lin_view(held2)
+    let c0 = if move held0 is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 0 }
+    let c1 = if move held1 is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 0 }
+    let c2 = if move held2 is .Left(tok) | .Right(tok) { close_tok(move tok) } else { 5 }
+    let h_left = LinHolder { item: LinTok { tag: 11 } }
+    let h_right = LinHolder { item: LinTok { tag: 13 } }
+    let b0 = by_borrowed_holder(.Left(h_left))
+    let b1 = by_borrowed_holder(.Right(h_right))
+    let b2 = by_borrowed_holder(.Empty)
+    let LinHolder { item: hl } = move h_left
+    let LinHolder { item: hr } = move h_right
+    let hc = close_tok(move hl) + close_tok(move hr)
+    acc |= bit(
+        l0 == 7 && l1 == 9 && l2 == 5 && v0 == 7 && v1 == 9 && v2 == 0
+        && c0 == 7 && c1 == 9 && c2 == 5 && b0 == 11 && b1 == 13 && b2 == 0 && hc == 24,
+        10
+    )
+    acc
+}
+"""
+    let one: u64 = 1
+    let want: u64 = (one << 11) - 1
+    assert ris_run_status(src) == "ok $want"
+}
+
+test "or-patterns in is and match normalize mixed owned and borrowed view bindings" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum MixStr { A(str), B(view StrHolder) }
+priv enum NestedInner { Text(str), Empty }
+priv enum NestedOuter { A(NestedInner), B(view StrHolder) }
+priv enum MixStrRec { A(str), B(view StrHolder), Next(MixStrRec) }
+priv enum LinMixEnum { A(str), B, C(LinTok) }
+
+priv fn by_mix_ab(move e: MixStr) -> (u64, u8) {
+    if move e is .A(s) | .B(StrHolder { s }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_mix_ba(move e: MixStr) -> (u64, u8) {
+    if move e is .B(StrHolder { s }) | .A(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_mix_match_ab(move e: MixStr) -> (u64, u8) {
+    match move e { .A(s) | .B(StrHolder { s }) => (s.len(), last_byte(s)) }
+}
+priv fn by_mix_match_ba(move e: MixStr) -> (u64, u8) {
+    match move e { .B(StrHolder { s }) | .A(s) => (s.len(), last_byte(s)) }
+}
+priv fn by_mix_let_ab(move e: MixStr) -> (u64, u8) { let .A(s) | .B(StrHolder { s }) = move e; (s.len(), last_byte(s)) }
+priv fn by_mix_let_ba(move e: MixStr) -> (u64, u8) { let .B(StrHolder { s }) | .A(s) = move e; (s.len(), last_byte(s)) }
+priv fn by_nested_is_ab(move e: NestedOuter) -> (u64, u8) {
+    if move e is .A(.Text(s)) | .B(StrHolder { s }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_nested_is_ba(move e: NestedOuter) -> (u64, u8) {
+    if move e is .B(StrHolder { s }) | .A(.Text(s)) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_nested_match_ab(move e: NestedOuter) -> (u64, u8) {
+    match move e { .A(.Text(s)) | .B(StrHolder { s }) => (s.len(), last_byte(s)), .A(.Empty) => (0, 0) }
+}
+priv fn by_nested_match_ba(move e: NestedOuter) -> (u64, u8) {
+    match move e { .B(StrHolder { s }) | .A(.Text(s)) => (s.len(), last_byte(s)), .A(.Empty) => (0, 0) }
+}
+priv fn by_nested_let_ab(move e: NestedOuter) -> (u64, u8) {
+    let .A(.Text(s)) | .B(StrHolder { s }) = move e else { return (0, 0) }; (s.len(), last_byte(s))
+}
+priv fn by_nested_let_ba(move e: NestedOuter) -> (u64, u8) {
+    let .B(StrHolder { s }) | .A(.Text(s)) = move e else { return (0, 0) }; (s.len(), last_byte(s))
+}
+priv fn by_mix_rec_ab(move e: MixStrRec) -> (u64, u8) {
+    if move e is .A(s) | .B(StrHolder { s }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_mix_rec_ba(move e: MixStrRec) -> (u64, u8) {
+    if move e is .B(StrHolder { s }) | .A(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_lin_split_ab(move e: LinMixEnum, vh: view StrHolder) -> (u64, u8) {
+    match (move e, vh) { (.A(s), _) | (.B, StrHolder { s }) => (s.len(), last_byte(s)), (.C(t), _) => (close_tok(move t), 0) }
+}
+priv fn by_lin_split_ba(move e: LinMixEnum, vh: view StrHolder) -> (u64, u8) {
+    match (move e, vh) { (.B, StrHolder { s }) | (.A(s), _) => (s.len(), last_byte(s)), (.C(t), _) => (close_tok(move t), 0) }
+}
+
+pub fn entry() -> u64 {
+    let sh = StrHolder { s: heap_str("heap_borrowed_holder_", "payload_q") }
+    let z: (u64, u8) = (0, 0)
+    let acc: u64 = 0
+    acc |= bit(
+        pair_eq(by_mix_ab(.A(heap_str("heap_owned_mix_a_", "payload_m"))), (26, 'm')) && pair_eq(by_mix_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_ba(.A(heap_str("heap_owned_mix_b_", "payload_n"))), (26, 'n')) && pair_eq(by_mix_ba(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_match_ab(.A(heap_str("heap_owned_mix_c_", "payload_o"))), (26, 'o')) && pair_eq(by_mix_match_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_match_ba(.A(heap_str("heap_owned_mix_e_", "payload_r"))), (26, 'r')) && pair_eq(by_mix_match_ba(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_let_ab(.A(heap_str("heap_owned_mix_d_", "payload_p"))), (26, 'p')) && pair_eq(by_mix_let_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_let_ba(.A(heap_str("heap_owned_mix_f_", "payload_s"))), (26, 's')) && pair_eq(by_mix_let_ba(.B(sh)), (30, 'q')),
+        0
+    )
+    acc |= bit(
+        pair_eq(by_nested_is_ab(.A(.Text(heap_str("heap_nested_mix_1_", "payload_1")))), (27, '1')) && pair_eq(by_nested_is_ab(.B(sh)), (30, 'q')) && pair_eq(by_nested_is_ab(.A(.Empty)), z)
+        && pair_eq(by_nested_is_ba(.A(.Text(heap_str("heap_nested_mix_2_", "payload_2")))), (27, '2')) && pair_eq(by_nested_is_ba(.B(sh)), (30, 'q')) && pair_eq(by_nested_is_ba(.A(.Empty)), z)
+        && pair_eq(by_nested_match_ab(.A(.Text(heap_str("heap_nested_mix_3_", "payload_3")))), (27, '3')) && pair_eq(by_nested_match_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_nested_match_ba(.A(.Text(heap_str("heap_nested_mix_4_", "payload_4")))), (27, '4')) && pair_eq(by_nested_match_ba(.B(sh)), (30, 'q'))
+        && pair_eq(by_nested_let_ab(.A(.Text(heap_str("heap_nested_mix_5_", "payload_5")))), (27, '5')) && pair_eq(by_nested_let_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_nested_let_ba(.A(.Text(heap_str("heap_nested_mix_6_", "payload_6")))), (27, '6')) && pair_eq(by_nested_let_ba(.B(sh)), (30, 'q')),
+        1
+    )
+    acc |= bit(
+        pair_eq(by_mix_rec_ab(.A(heap_str("heap_mix_str_rec_", "payload_x"))), (26, 'x')) && pair_eq(by_mix_rec_ab(.B(sh)), (30, 'q'))
+        && pair_eq(by_mix_rec_ba(.A(heap_str("heap_mix_str_rec_", "payload_y"))), (26, 'y')) && pair_eq(by_mix_rec_ba(.B(sh)), (30, 'q')),
+        2
+    )
+    acc |= bit(
+        pair_eq(by_lin_split_ab(.A(heap_str("heap_lin_split_a_", "payload_3")), sh), (26, '3'))
+        && pair_eq(by_lin_split_ab(.B, sh), (30, 'q')) && pair_eq(by_lin_split_ab(.C(LinTok { tag: 63 }), sh), (63, 0))
+        && pair_eq(by_lin_split_ba(.A(heap_str("heap_lin_split_a_", "payload_4")), sh), (26, '4'))
+        && pair_eq(by_lin_split_ba(.B, sh), (30, 'q')) && pair_eq(by_lin_split_ba(.C(LinTok { tag: 64 }), sh), (64, 0)),
+        3
+    )
+    acc
+}
+"""
+    assert ris_run_status(src) == "ok 15"
+}
+
+test "or-patterns in is and match handle flagged, nested-tag, wrapped, sibling, and split-tuple moves" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum FlagStr { A { s: str, flag: bool }, B(str), Empty }
+priv enum FlagEnum { A { s: str, flag: Flag }, B(str), Empty }
+priv enum FlagWrap { Some(FlagStr), None }
+priv struct FlagTwo { k: Flag, e: FlagStr }
+priv enum TwoStr { A(str), B(str) }
+priv enum SibBool { Some { e: TwoStr, flag: bool }, None }
+priv enum SibBoolRev { Some { flag: bool, e: TwoStr }, None }
+priv enum SibText { Some { e: TwoStr, key: str }, None }
+priv enum SibEnum { Some { e: TwoStr, flag: Flag }, None }
+priv enum PickStr { T(str), U(u64) }
+priv enum PickWrap { P { x: PickStr, y: str }, Q }
+priv enum PickOuter { A(PickStr), B(str) }
+priv enum SplitUnrel { A(str), B, C { n: u64, flag: bool }, D(view NumHolder) }
+
+priv fn take_two_str(move e: TwoStr) -> (u64, u8) { match move e { .A(s) | .B(s) => take_str_pair(move s) } }
+priv fn by_flag_str_ab(move e: FlagStr) -> (u64, u8) {
+    if move e is .A { s, flag: true } | .B(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_flag_str_ba(move e: FlagStr) -> (u64, u8) {
+    if move e is .B(s) | .A { s, flag: true } { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_flag_str_match_ab(move e: FlagStr) -> (u64, u8) {
+    match move e { .A { s, flag: true } | .B(s) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_str_match_ba(move e: FlagStr) -> (u64, u8) {
+    match move e { .B(s) | .A { s, flag: true } => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_enum_is_ab(move e: FlagEnum) -> (u64, u8) {
+    if move e is .A { s, flag: .Yes } | .B(s) { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_flag_enum_is_ba(move e: FlagEnum) -> (u64, u8) {
+    if move e is .B(s) | .A { s, flag: .Yes } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_flag_enum_match_ab(move e: FlagEnum) -> (u64, u8) {
+    match move e { .A { s, flag: .Yes } | .B(s) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_enum_match_ba(move e: FlagEnum) -> (u64, u8) {
+    match move e { .B(s) | .A { s, flag: .Yes } => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_wrap_is_ab(move w: FlagWrap) -> (u64, u8) {
+    if move w is .Some(.A { s, flag: true }) | .Some(.B(s)) { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_flag_wrap_is_ba(move w: FlagWrap) -> (u64, u8) {
+    if move w is .Some(.B(s)) | .Some(.A { s, flag: true }) { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_flag_wrap_match_ab(move w: FlagWrap) -> (u64, u8) {
+    match move w { .Some(.A { s, flag: true } | .B(s)) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_wrap_match_ba(move w: FlagWrap) -> (u64, u8) {
+    match move w { .Some(.B(s) | .A { s, flag: true }) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_two_ab(move w: FlagTwo) -> (u64, u8) {
+    match move w { FlagTwo { k: .Yes, e: .A { s, flag: true } } | FlagTwo { k: .Yes, e: .B(s) } => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_two_ba(move w: FlagTwo) -> (u64, u8) {
+    match move w { FlagTwo { k: .Yes, e: .B(s) } | FlagTwo { k: .Yes, e: .A { s, flag: true } } => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_sib_bool_ab(move o: SibBool) -> (u64, u8) {
+    if move o is .Some { e: .A(s), flag: true } | .Some { e: .B(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_sib_bool_ba(move o: SibBool) -> (u64, u8) {
+    if move o is .Some { e: .B(s), .. } | .Some { e: .A(s), flag: true } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_sib_bool_rev(move o: SibBoolRev) -> (u64, u8) {
+    if move o is .Some { flag: true, e: .A(s) } | .Some { e: .B(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_sib_bool_whole_fb(move o: SibBool) -> (u64, u8) {
+    match move o { .Some { e: .A(s), flag: true } => take_str_pair(move s), .Some { e: x, .. } => take_two_str(move x), .None => (0, 0) }
+}
+priv fn by_sib_text_whole_fb(move o: SibText) -> (u64, u8) {
+    match move o { .Some { e: .A(s), key: "hit" } => take_str_pair(move s), .Some { e: x, .. } => take_two_str(move x), .None => (0, 0) }
+}
+priv fn by_sib_enum_ab(move o: SibEnum) -> (u64, u8) {
+    if move o is .Some { e: .A(s), flag: .Yes } | .Some { e: .B(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_sib_enum_ba(move o: SibEnum) -> (u64, u8) {
+    if move o is .Some { e: .B(s), .. } | .Some { e: .A(s), flag: .Yes } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_pick_wrap_ab(move w: PickWrap) -> (u64, u8) {
+    if move w is .P { x: .T(s), .. } | .P { x: .U(1), y: s } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_pick_wrap_ba(move w: PickWrap) -> (u64, u8) {
+    if move w is .P { x: .U(1), y: s } | .P { x: .T(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_pick_outer_ab(move e: PickOuter) -> (u64, u8) {
+    match move e { .A(.T(s)) | .B(s) => take_str_pair(move s), .A(.U(1)) => (1, 1), _ => (0, 0) }
+}
+priv fn by_pick_outer_ba(move e: PickOuter) -> (u64, u8) {
+    match move e { .B(s) | .A(.T(s)) => take_str_pair(move s), .A(.U(1)) => (1, 1), _ => (0, 0) }
+}
+priv fn by_flag_split_ab(move e: FlagStr, n: u64) -> (u64, u8) {
+    match (move e, n) { (.A { s, flag: true }, _) | (.B(s), _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_flag_split_ba(move e: FlagStr, n: u64) -> (u64, u8) {
+    match (move e, n) { (.B(s), _) | (.A { s, flag: true }, _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_split_sib_bool(flag: bool, move e: TwoStr) -> (u64, u8) {
+    match (move e, flag) { (.A(s), true) | (.B(s), _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_split_sib_enum(move e: TwoStr, flag: Flag) -> (u64, u8) {
+    match (move e, flag) { (.A(s), .Yes) | (.B(s), _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_split_two_indep(move e: FlagStr, move extra: str) -> u64 {
+    match (move e, move extra) { (.A { s, flag: true }, t) | (.B(s), t) => take_str_pair(move s).0 + take_str_pair(move t).0, _ => 0 }
+}
+priv fn by_split_three_owned_ab(move a: FlagStr, move b: FlagStr) -> (u64, u8) {
+    match (move a, move b) { (.A { s, flag: true }, _) | (.B(s), _) | (.Empty, .B(s)) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_split_three_owned_ba(move a: FlagStr, move b: FlagStr) -> (u64, u8) {
+    match (move a, move b) { (.Empty, .B(s)) | (.B(s), _) | (.A { s, flag: true }, _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_split_unrel_with_c(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.A(s), _) | (.B, .A(s)) => (s.len(), last_byte(s)), (.C { n, flag: true }, _) => (n, 1), _ => (0, 0) }
+}
+priv fn by_split_unrel_no_c(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.A(s), _) | (.B, .A(s)) => (s.len(), last_byte(s)), _ => (0, 0) }
+}
+priv fn by_split_unrel_or_c_ab(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.A(s), _) | (.B, .A(s)) => (s.len(), last_byte(s)), (.C { n, flag: true }, _) | (.C { n, flag: false }, _) => (n, 1), _ => (0, 0) }
+}
+priv fn by_split_unrel_or_c_ba(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.B, .A(s)) | (.A(s), _) => (s.len(), last_byte(s)), (.C { n, flag: true }, _) | (.C { n, flag: false }, _) => (n, 1), _ => (0, 0) }
+}
+priv fn by_split_unrel_view_d_ab(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.A(s), _) | (.B, .A(s)) => (s.len(), last_byte(s)), (.D(NumHolder { n }), _) => (n, 2), _ => (0, 0) }
+}
+priv fn by_split_unrel_view_d_ba(move a: SplitUnrel, b: SplitUnrel) -> (u64, u8) {
+    match (move a, b) { (.B, .A(s)) | (.A(s), _) => (s.len(), last_byte(s)), (.D(NumHolder { n }), _) => (n, 2), _ => (0, 0) }
+}
+
+pub fn entry() -> u64 {
+    let nh = NumHolder { n: 52 }
+    let z: (u64, u8) = (0, 0)
+    let acc: u64 = 0
+    acc |= bit(
+        pair_eq(by_flag_str_ab(.A { s: heap_str("heap_flag_str_true_", "payload_t"), flag: true }), (28, 't'))
+        && pair_eq(by_flag_str_ab(.A { s: heap_str("heap_flag_str_false_", "payload_f"), flag: false }), z)
+        && pair_eq(by_flag_str_ab(.B(heap_str("heap_flag_str_b_", "payload_b"))), (25, 'b')) && pair_eq(by_flag_str_ab(.Empty), z)
+        && pair_eq(by_flag_str_ba(.A { s: heap_str("heap_flag_str_true_", "payload_u"), flag: true }), (28, 'u'))
+        && pair_eq(by_flag_str_ba(.B(heap_str("heap_flag_str_b_", "payload_w"))), (25, 'w'))
+        && pair_eq(by_flag_str_match_ab(.A { s: heap_str("heap_flag_match_", "payload_a"), flag: true }), (25, 'a'))
+        && pair_eq(by_flag_str_match_ab(.A { s: heap_str("heap_flag_match_", "payload_b"), flag: false }), z)
+        && pair_eq(by_flag_str_match_ab(.B(heap_str("heap_flag_match_b_", "payload_c"))), (27, 'c'))
+        && pair_eq(by_flag_str_match_ba(.A { s: heap_str("heap_flag_match_", "payload_d"), flag: true }), (25, 'd'))
+        && pair_eq(by_flag_str_match_ba(.B(heap_str("heap_flag_match_b_", "payload_e"))), (27, 'e')),
+        0
+    )
+    acc |= bit(
+        pair_eq(by_flag_enum_is_ab(.A { s: heap_str("heap_flag_enum_", "payload_f"), flag: .Yes }), (24, 'f'))
+        && pair_eq(by_flag_enum_is_ab(.A { s: heap_str("heap_flag_enum_", "payload_g"), flag: .No }), z)
+        && pair_eq(by_flag_enum_is_ab(.B(heap_str("heap_flag_enum_b_", "payload_h"))), (26, 'h')) && pair_eq(by_flag_enum_is_ab(.Empty), z)
+        && pair_eq(by_flag_enum_is_ba(.A { s: heap_str("heap_flag_enum_", "payload_i"), flag: .Yes }), (24, 'i'))
+        && pair_eq(by_flag_enum_is_ba(.B(heap_str("heap_flag_enum_b_", "payload_k"))), (26, 'k'))
+        && pair_eq(by_flag_enum_match_ab(.A { s: heap_str("heap_flag_enum_", "payload_l"), flag: .Yes }), (24, 'l'))
+        && pair_eq(by_flag_enum_match_ab(.A { s: heap_str("heap_flag_enum_", "payload_m"), flag: .No }), z)
+        && pair_eq(by_flag_enum_match_ab(.B(heap_str("heap_flag_enum_b_", "payload_n"))), (26, 'n')) && pair_eq(by_flag_enum_match_ab(.Empty), z)
+        && pair_eq(by_flag_enum_match_ba(.A { s: heap_str("heap_flag_enum_", "payload_o"), flag: .Yes }), (24, 'o'))
+        && pair_eq(by_flag_enum_match_ba(.A { s: heap_str("heap_flag_enum_", "payload_p"), flag: .No }), z)
+        && pair_eq(by_flag_enum_match_ba(.B(heap_str("heap_flag_enum_b_", "payload_q"))), (26, 'q')) && pair_eq(by_flag_enum_match_ba(.Empty), z),
+        1
+    )
+    acc |= bit(
+        pair_eq(by_flag_wrap_is_ab(.Some(.A { s: heap_str("heap_flag_wrap_", "payload_1"), flag: true })), (24, '1'))
+        && pair_eq(by_flag_wrap_is_ab(.Some(.A { s: heap_str("heap_flag_wrap_", "payload_2"), flag: false })), z)
+        && pair_eq(by_flag_wrap_is_ab(.Some(.B(heap_str("heap_flag_wrap_b_", "payload_3")))), (26, '3')) && pair_eq(by_flag_wrap_is_ab(.None), z)
+        && pair_eq(by_flag_wrap_is_ba(.Some(.A { s: heap_str("heap_flag_wrap_", "payload_4"), flag: true })), (24, '4'))
+        && pair_eq(by_flag_wrap_is_ba(.Some(.B(heap_str("heap_flag_wrap_b_", "payload_5")))), (26, '5'))
+        && pair_eq(by_flag_wrap_match_ab(.Some(.A { s: heap_str("heap_flag_wrap_", "payload_6"), flag: true })), (24, '6'))
+        && pair_eq(by_flag_wrap_match_ab(.Some(.B(heap_str("heap_flag_wrap_b_", "payload_7")))), (26, '7'))
+        && pair_eq(by_flag_wrap_match_ba(.Some(.A { s: heap_str("heap_flag_wrap_", "payload_8"), flag: true })), (24, '8'))
+        && pair_eq(by_flag_wrap_match_ba(.Some(.B(heap_str("heap_flag_wrap_b_", "payload_9")))), (26, '9'))
+        && pair_eq(by_flag_two_ab(FlagTwo { k: .Yes, e: .A { s: heap_str("heap_flag_two_", "payload_10"), flag: true } }), (24, '0'))
+        && pair_eq(by_flag_two_ab(FlagTwo { k: .Yes, e: .B(heap_str("heap_flag_two_b_", "payload_11")) }), (26, '1'))
+        && pair_eq(by_flag_two_ba(FlagTwo { k: .Yes, e: .A { s: heap_str("heap_flag_two_", "payload_12"), flag: true } }), (24, '2'))
+        && pair_eq(by_flag_two_ba(FlagTwo { k: .Yes, e: .B(heap_str("heap_flag_two_b_", "payload_13")) }), (26, '3')),
+        2
+    )
+    acc |= bit(
+        pair_eq(by_sib_bool_ab(.Some { e: .A(heap_str("heap_sib_bool_a_", "payload_1")), flag: true }), (25, '1'))
+        && pair_eq(by_sib_bool_ab(.Some { e: .A(heap_str("heap_sib_bool_a_", "payload_2")), flag: false }), z)
+        && pair_eq(by_sib_bool_ab(.Some { e: .B(heap_str("heap_sib_bool_b_", "payload_3")), flag: false }), (25, '3'))
+        && pair_eq(by_sib_bool_ba(.Some { e: .A(heap_str("heap_sib_bool_a_", "payload_4")), flag: true }), (25, '4'))
+        && pair_eq(by_sib_bool_ba(.Some { e: .B(heap_str("heap_sib_bool_b_", "payload_5")), flag: false }), (25, '5'))
+        && pair_eq(by_sib_bool_rev(.Some { flag: true, e: .A(heap_str("heap_sib_bool_r_", "payload_6")) }), (25, '6'))
+        && pair_eq(by_sib_bool_rev(.Some { flag: false, e: .B(heap_str("heap_sib_bool_r_", "payload_7")) }), (25, '7'))
+        && pair_eq(by_sib_bool_whole_fb(.Some { e: .A(heap_str("heap_sib_fb_aa_", "payload_1")), flag: true }), (24, '1'))
+        && pair_eq(by_sib_bool_whole_fb(.Some { e: .A(heap_str("heap_sib_fb_ff_", "payload_2")), flag: false }), (24, '2'))
+        && pair_eq(by_sib_bool_whole_fb(.Some { e: .B(heap_str("heap_sib_fb_bb_", "payload_3")), flag: false }), (24, '3'))
+        && pair_eq(by_sib_text_whole_fb(.Some { e: .A(heap_str("heap_sib_txt_1_", "payload_4")), key: "hit" }), (24, '4'))
+        && pair_eq(by_sib_text_whole_fb(.Some { e: .A(heap_str("heap_sib_txt_2_", "payload_5")), key: "miss" }), (24, '5'))
+        && pair_eq(by_sib_text_whole_fb(.Some { e: .B(heap_str("heap_sib_txt_3_", "payload_6")), key: "miss" }), (24, '6'))
+        && pair_eq(by_sib_enum_ab(.Some { e: .A(heap_str("heap_sib_enum_1_", "payload_1")), flag: .Yes }), (25, '1'))
+        && pair_eq(by_sib_enum_ab(.Some { e: .A(heap_str("heap_sib_enum_2_", "payload_2")), flag: .No }), z)
+        && pair_eq(by_sib_enum_ab(.Some { e: .B(heap_str("heap_sib_enum_3_", "payload_3")), flag: .No }), (25, '3'))
+        && pair_eq(by_sib_enum_ba(.Some { e: .A(heap_str("heap_sib_enum_4_", "payload_4")), flag: .Yes }), (25, '4'))
+        && pair_eq(by_sib_enum_ba(.Some { e: .B(heap_str("heap_sib_enum_5_", "payload_5")), flag: .No }), (25, '5')),
+        3
+    )
+    acc |= bit(
+        pair_eq(by_pick_wrap_ab(.P { x: .T(heap_str("heap_pick_wrap_t_", "payload_1")), y: "unused" }), (26, '1'))
+        && pair_eq(by_pick_wrap_ab(.P { x: .U(1), y: heap_str("heap_pick_wrap_y_", "payload_2") }), (26, '2'))
+        && pair_eq(by_pick_wrap_ab(.P { x: .U(2), y: "miss" }), z)
+        && pair_eq(by_pick_wrap_ba(.P { x: .T(heap_str("heap_pick_wrap_t_", "payload_3")), y: "unused" }), (26, '3'))
+        && pair_eq(by_pick_wrap_ba(.P { x: .U(1), y: heap_str("heap_pick_wrap_y_", "payload_4") }), (26, '4'))
+        && pair_eq(by_pick_outer_ab(.A(.T(heap_str("heap_pick_outer_", "payload_5")))), (25, '5'))
+        && pair_eq(by_pick_outer_ab(.B(heap_str("heap_pick_outer_b_", "payload_6"))), (27, '6'))
+        && pair_eq(by_pick_outer_ab(.A(.U(1))), (1, 1))
+        && pair_eq(by_pick_outer_ba(.A(.T(heap_str("heap_pick_outer_", "payload_7")))), (25, '7'))
+        && pair_eq(by_pick_outer_ba(.B(heap_str("heap_pick_outer_b_", "payload_8"))), (27, '8')),
+        4
+    )
+    acc |= bit(
+        pair_eq(by_flag_split_ab(.A { s: heap_str("heap_flag_split_", "payload_1"), flag: true }, 9), (25, '1'))
+        && pair_eq(by_flag_split_ab(.B(heap_str("heap_flag_split_b_", "payload_2")), 9), (27, '2'))
+        && pair_eq(by_flag_split_ba(.A { s: heap_str("heap_flag_split_", "payload_3"), flag: true }, 9), (25, '3'))
+        && pair_eq(by_flag_split_ba(.B(heap_str("heap_flag_split_b_", "payload_4")), 9), (27, '4'))
+        && pair_eq(by_split_sib_bool(true, .A(heap_str("heap_split_sib_", "payload_8"))), (24, '8'))
+        && pair_eq(by_split_sib_bool(false, .A(heap_str("heap_split_sib_", "payload_9"))), z)
+        && pair_eq(by_split_sib_bool(false, .B(heap_str("heap_split_sib_b_", "payload_0"))), (26, '0'))
+        && pair_eq(by_split_sib_enum(.A(heap_str("heap_split_se_1_", "payload_6")), .Yes), (25, '6'))
+        && pair_eq(by_split_sib_enum(.A(heap_str("heap_split_se_2_", "payload_7")), .No), z)
+        && pair_eq(by_split_sib_enum(.B(heap_str("heap_split_se_3_", "payload_8")), .No), (25, '8'))
+        && by_split_two_indep(.A { s: heap_str("heap_two_indep_a_", "payload_1"), flag: true }, heap_str("heap_two_indep_t_", "payload_2")) == 52
+        && by_split_two_indep(.B(heap_str("heap_two_indep_b_", "payload_3")), heap_str("heap_two_indep_t_", "payload_4")) == 52
+        && by_split_two_indep(.Empty, heap_str("heap_two_indep_e_", "payload_5")) == 0
+        && pair_eq(by_split_three_owned_ab(.A { s: heap_str("heap_three_own_1_", "payload_a"), flag: true }, .Empty), (26, 'a'))
+        && pair_eq(by_split_three_owned_ab(.B(heap_str("heap_three_own_2_", "payload_b")), .Empty), (26, 'b'))
+        && pair_eq(by_split_three_owned_ab(.Empty, .B(heap_str("heap_three_own_3_", "payload_c"))), (26, 'c'))
+        && pair_eq(by_split_three_owned_ab(.A { s: heap_str("heap_three_own_4_", "payload_d"), flag: false }, .Empty), z)
+        && pair_eq(by_split_three_owned_ba(.A { s: heap_str("heap_three_own_5_", "payload_e"), flag: true }, .Empty), (26, 'e'))
+        && pair_eq(by_split_three_owned_ba(.B(heap_str("heap_three_own_6_", "payload_f")), .Empty), (26, 'f'))
+        && pair_eq(by_split_three_owned_ba(.Empty, .B(heap_str("heap_three_own_7_", "payload_g"))), (26, 'g')),
+        5
+    )
+    acc |= bit(
+        pair_eq(by_split_unrel_with_c(.A(heap_str("heap_split_unrel_", "payload_a")), .B), (26, 'a'))
+        && pair_eq(by_split_unrel_with_c(.B, .A(heap_str("heap_split_unrel_", "payload_b"))), (26, 'b'))
+        && pair_eq(by_split_unrel_with_c(.C { n: 88, flag: true }, .B), (88, 1))
+        && pair_eq(by_split_unrel_with_c(.C { n: 88, flag: false }, .B), z)
+        && pair_eq(by_split_unrel_no_c(.A(heap_str("heap_split_unrel_", "payload_c")), .B), (26, 'c'))
+        && pair_eq(by_split_unrel_no_c(.B, .A(heap_str("heap_split_unrel_", "payload_d"))), (26, 'd'))
+        && pair_eq(by_split_unrel_or_c_ab(.A(heap_str("heap_split_or_c_", "payload_1")), .B), (25, '1'))
+        && pair_eq(by_split_unrel_or_c_ab(.B, .A(heap_str("heap_split_or_c_", "payload_2"))), (25, '2'))
+        && pair_eq(by_split_unrel_or_c_ab(.C { n: 44, flag: true }, .B), (44, 1))
+        && pair_eq(by_split_unrel_or_c_ab(.C { n: 45, flag: false }, .B), (45, 1))
+        && pair_eq(by_split_unrel_or_c_ba(.A(heap_str("heap_split_or_c_", "payload_3")), .B), (25, '3'))
+        && pair_eq(by_split_unrel_or_c_ba(.B, .A(heap_str("heap_split_or_c_", "payload_4"))), (25, '4'))
+        && pair_eq(by_split_unrel_view_d_ab(.A(heap_str("heap_split_view_d_", "payload_1")), .B), (27, '1'))
+        && pair_eq(by_split_unrel_view_d_ab(.B, .A(heap_str("heap_split_view_d_", "payload_2"))), (27, '2'))
+        && pair_eq(by_split_unrel_view_d_ba(.A(heap_str("heap_split_view_d_", "payload_3")), .B), (27, '3'))
+        && pair_eq(by_split_unrel_view_d_ba(.B, .A(heap_str("heap_split_view_d_", "payload_4"))), (27, '4'))
+        && pair_eq(by_split_unrel_view_d_ab(.D(nh), .B), (52, 2)) && pair_eq(by_split_unrel_view_d_ba(.D(nh), .B), (52, 2)),
+        6
+    )
+    acc
+}
+"""
+    assert ris_run_status(src) == "ok 127"
+}
+
+test "or-patterns in is and match preserve recursive cell extraction and double-view fallbacks" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum RecordMsg { Info { msg: str, code: u64 }, Warn { code: u64, msg: str }, Quiet }
+priv enum FlagInner { A(Flag), B }
+priv enum ConsDoubleView { Own(LinTok), Br(view (view FlagInner)), Empty }
+priv enum RecCell { Node { s: str, flag: bool, next: RecCell }, End }
+priv enum RecOuter { A(RecCell), B(str) }
+priv enum RecCellText { Node { s: str, key: str, next: RecCellText }, End }
+priv enum RecOuterText { A(RecCellText), B(str) }
+priv enum RecFlag { A { s: str, flag: Flag, next: RecFlag }, B(str) }
+priv enum RecFlagNode { Node { s: str, k: Flag, next: RecFlagNode }, End }
+priv enum RecFlagOuter { A(RecFlagNode), B(str) }
+priv enum WholeRec { Node { flag: bool, next: WholeRec }, End }
+priv enum RecViewFlag { A { s: str, flag: view Flag }, B(str), Next(RecViewFlag) }
+priv enum OwnedSub { T(str), U }
+priv enum RecOwnedSub { A(OwnedSub), B(str), Next(RecOwnedSub) }
+priv enum PairSub { P { a: str, b: str }, Q }
+priv enum RecPairSub { Node { i: PairSub, next: RecPairSub }, Other { a: str, b: str }, End }
+priv enum RecTwo { A(str), B(str), Next(RecTwo) }
+priv enum RecSibWrap { P { r: RecTwo, flag: Flag }, Empty }
+priv enum RecSibRev { P { flag: Flag, r: RecTwo }, Empty }
+priv enum WholeRecL { Node { flag: bool, next: WholeRecL }, End(LinTok) }
+priv enum WholeWrapL { Wrap(WholeRecL), Empty }
+priv enum WholeSibL { P { k: bool, r: WholeRecL }, Empty }
+priv enum InnerLin2 { A(LinTok), B(LinTok) }
+priv linear enum OuterLin2 { Wrap(InnerLin2), Direct(LinTok) }
+
+priv fn by_rec_direct_is_ab(move e: RecOuter) -> (u64, u8) {
+    if move e is .A(.Node { s, .. }) | .B(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_direct_is_ba(move e: RecOuter) -> (u64, u8) {
+    if move e is .B(s) | .A(.Node { s, .. }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_direct_match_ab(move e: RecOuter) -> (u64, u8) {
+    match move e { .A(.Node { s, .. }) | .B(s) => (s.len(), last_byte(s)), .A(.End) => (0, 0) }
+}
+priv fn by_rec_outer_ab(move e: RecOuter) -> (u64, u8) {
+    if move e is .A(.Node { s, flag: true, .. }) | .B(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_outer_ba(move e: RecOuter) -> (u64, u8) {
+    if move e is .B(s) | .A(.Node { s, flag: true, .. }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_outer_text_ab(move e: RecOuterText) -> (u64, u8) {
+    if move e is .A(.Node { s, key: "hit", .. }) | .B(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_outer_text_ba(move e: RecOuterText) -> (u64, u8) {
+    if move e is .B(s) | .A(.Node { s, key: "hit", .. }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_outer_text_match_ab(move e: RecOuterText) -> (u64, u8) {
+    match move e { .A(.Node { s, key: "hit", .. }) | .B(s) => (s.len(), last_byte(s)), _ => (0, 0) }
+}
+priv fn by_rec_outer_text_match_ba(move e: RecOuterText) -> (u64, u8) {
+    match move e { .B(s) | .A(.Node { s, key: "hit", .. }) => (s.len(), last_byte(s)), _ => (0, 0) }
+}
+priv fn by_rec_flag_ab(move r: RecFlag) -> (u64, u8) {
+    if move r is .A { s, flag: .Yes, .. } | .B(s) { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_flag_ba(move r: RecFlag) -> (u64, u8) {
+    if move r is .B(s) | .A { s, flag: .Yes, .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_flag_outer_is_ab(move e: RecFlagOuter) -> (u64, u8) {
+    if move e is .A(.Node { s, k: .Yes, .. }) | .B(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_flag_outer_is_ba(move e: RecFlagOuter) -> (u64, u8) {
+    if move e is .B(s) | .A(.Node { s, k: .Yes, .. }) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_rec_flag_outer_match_fb(move e: RecFlagOuter) -> (u64, u8) {
+    match move e { .A(.Node { s, k: .Yes, .. }) | .B(s) => (s.len(), last_byte(s)), .A(.Node { s, .. }) => (s.len() + 100, last_byte(s)), .A(.End) => (0, 0) }
+}
+priv fn by_whole_rec(r: WholeRec) -> u64 {
+    match r { .Node { flag: true, next: x } | x => if x is .End { 1 } else { 2 } }
+}
+priv fn by_rec_view_flag_ab(move r: RecViewFlag) -> (u64, u8) {
+    if move r is .A { s, flag: .Yes } | .B(s) { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_view_flag_ba(move r: RecViewFlag) -> (u64, u8) {
+    if move r is .B(s) | .A { s, flag: .Yes } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_owned_sub_ab(move r: RecOwnedSub) -> str { if move r is .A(.T(s)) | .B(s) { s } else { "" } }
+priv fn by_rec_owned_sub_ba(move r: RecOwnedSub) -> str { if move r is .B(s) | .A(.T(s)) { s } else { "" } }
+priv fn by_rec_pair_sub_ab(move r: RecPairSub) -> u64 {
+    match move r { .Node { i: .P { a, b }, .. } | .Other { a, b } => take_str_pair(move a).0 + take_str_pair(move b).0, _ => 0 }
+}
+priv fn by_rec_pair_sub_ba(move r: RecPairSub) -> u64 {
+    match move r { .Other { a, b } | .Node { i: .P { a, b }, .. } => take_str_pair(move a).0 + take_str_pair(move b).0, _ => 0 }
+}
+priv fn by_rec_sib_ab(move w: RecSibWrap) -> (u64, u8) {
+    if move w is .P { r: .A(s), flag: .Yes } | .P { r: .B(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_sib_ba(move w: RecSibWrap) -> (u64, u8) {
+    if move w is .P { r: .B(s), .. } | .P { r: .A(s), flag: .Yes } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_sib_split(move r: RecTwo, flag: Flag) -> (u64, u8) {
+    match (move r, flag) { (.A(s), .Yes) | (.B(s), _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_rec_sib_rev_ba(move w: RecSibRev) -> (u64, u8) {
+    if move w is .P { r: .B(s), .. } | .P { flag: .Yes, r: .A(s) } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn by_rec_sib_rev_ab(move w: RecSibRev) -> (u64, u8) {
+    if move w is .P { flag: .Yes, r: .A(s) } | .P { r: .B(s), .. } { take_str_pair(move s) } else { (0, 0) }
+}
+priv fn drain_whole_l(move r: WholeRecL) -> u64 {
+    match move r {
+        .Node { next, .. } => drain_whole_l(move next) + 10,
+        .End(t) => close_tok(move t),
+    }
+}
+priv fn by_whole_wrap_l(move w: WholeWrapL) -> u64 {
+    let r: WholeRecL = if move w is .Wrap(.Node { flag: true, next: x }) | .Wrap(x) {
+        move x
+    } else {
+        .End(LinTok { tag: 5 })
+    }
+    drain_whole_l(move r)
+}
+priv fn by_whole_sib_l(move w: WholeSibL) -> u64 {
+    let r: WholeRecL = if move w is .P { k: true, r: x } | .P { r: .Node { flag: true, next: x }, .. } | .P { r: x, .. } {
+        move x
+    } else {
+        .End(LinTok { tag: 9 })
+    }
+    drain_whole_l(move r)
+}
+priv fn by_outer_lin2(move e: OuterLin2) -> u64 {
+    if move e is .Wrap(.A(t)) | .Wrap(.B(t)) | .Direct(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_double_view_is(v: view (view Value)) -> (u64, u8) {
+    if v is .Text(s) | .Code(s) { (s.len(), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_double_view_match(v: view (view Value)) -> (u64, u8) {
+    match v { .Text(s) | .Code(s) => (s.len(), last_byte(s)), .Number(_) => (0, 0) }
+}
+priv fn by_double_view_rec(r: view (view RecordMsg)) -> (u64, u8) {
+    if r is .Info { msg, code } | .Warn { code, msg } { (code + msg.len(), last_byte(msg)) } else { (0, 0) }
+}
+priv fn inspect_vv_flag(v: view (view FlagInner)) -> u64 { match v { .A(.Yes) => 10, .A(.No) => 20, .B => 30 } }
+priv fn mk_cons_vv(v: view (view FlagInner)) -> ConsDoubleView { .Br(v) }
+priv fn by_cons_double_view_fallback(move c: ConsDoubleView) -> u64 {
+    match move c { .Own(t) => close_tok(move t), .Br(.A(.Yes)) => 1, .Br(other) => inspect_vv_flag(other), .Empty => 0 }
+}
+
+pub fn entry() -> u64 {
+    let z: (u64, u8) = (0, 0)
+    let fl_yes: Flag = .Yes
+    let fl_no: Flag = .No
+    let acc: u64 = 0
+    acc |= bit(
+        pair_eq(by_rec_direct_is_ab(.A(.Node { s: heap_str("heap_rec_direct_", "payload_a"), flag: false, next: .End })), (25, 'a'))
+        && pair_eq(by_rec_direct_is_ab(.A(.End)), z) && pair_eq(by_rec_direct_is_ab(.B(heap_str("heap_rec_direct_b_", "payload_b"))), (27, 'b'))
+        && pair_eq(by_rec_direct_is_ba(.A(.Node { s: heap_str("heap_rec_direct_", "payload_c"), flag: false, next: .End })), (25, 'c'))
+        && pair_eq(by_rec_direct_is_ba(.B(heap_str("heap_rec_direct_b_", "payload_d"))), (27, 'd'))
+        && pair_eq(by_rec_direct_match_ab(.A(.Node { s: heap_str("heap_rec_direct_", "payload_e"), flag: false, next: .End })), (25, 'e'))
+        && pair_eq(by_rec_direct_match_ab(.B(heap_str("heap_rec_direct_b_", "payload_f"))), (27, 'f'))
+        && pair_eq(by_rec_outer_ab(.A(.Node { s: heap_str("heap_rec_cell_node_", "payload_r"), flag: true, next: .End })), (28, 'r'))
+        && pair_eq(by_rec_outer_ab(.A(.Node { s: heap_str("heap_rec_cell_node_", "payload_f"), flag: false, next: .End })), z)
+        && pair_eq(by_rec_outer_ab(.B(heap_str("heap_rec_cell_direct_", "payload_s"))), (30, 's'))
+        && pair_eq(by_rec_outer_ba(.A(.Node { s: heap_str("heap_rec_cell_node_", "payload_t"), flag: true, next: .End })), (28, 't'))
+        && pair_eq(by_rec_outer_ba(.B(heap_str("heap_rec_cell_direct_", "payload_v"))), (30, 'v')),
+        0
+    )
+    acc |= bit(
+        pair_eq(by_rec_outer_text_ab(.A(.Node { s: heap_str("heap_rec_text_v1_", "payload_1"), key: "hit", next: .End })), (26, '1'))
+        && pair_eq(by_rec_outer_text_ab(.A(.Node { s: heap_str("heap_rec_text_v1_", "payload_2"), key: "miss", next: .End })), z)
+        && pair_eq(by_rec_outer_text_ab(.B(heap_str("heap_rec_text_direct_", "payload_3"))), (30, '3'))
+        && pair_eq(by_rec_outer_text_ba(.A(.Node { s: heap_str("heap_rec_text_v1_", "payload_4"), key: "hit", next: .End })), (26, '4'))
+        && pair_eq(by_rec_outer_text_ba(.B(heap_str("heap_rec_text_direct_", "payload_5"))), (30, '5'))
+        && pair_eq(by_rec_outer_text_match_ab(.A(.Node { s: heap_str("heap_rec_text_v1_", "payload_6"), key: "hit", next: .End })), (26, '6'))
+        && pair_eq(by_rec_outer_text_match_ab(.B(heap_str("heap_rec_text_direct_", "payload_7"))), (30, '7'))
+        && pair_eq(by_rec_outer_text_match_ba(.A(.Node { s: heap_str("heap_rec_text_v1_", "payload_8"), key: "hit", next: .End })), (26, '8'))
+        && pair_eq(by_rec_outer_text_match_ba(.B(heap_str("heap_rec_text_direct_", "payload_9"))), (30, '9')),
+        1
+    )
+    acc |= bit(
+        pair_eq(by_rec_flag_ab(.A { s: heap_str("heap_rec_flag_a_", "payload_1"), flag: .Yes, next: .B("end") }), (25, '1'))
+        && pair_eq(by_rec_flag_ab(.A { s: heap_str("heap_rec_flag_a_", "payload_2"), flag: .No, next: .B("end") }), z)
+        && pair_eq(by_rec_flag_ab(.B(heap_str("heap_rec_flag_b_", "payload_3"))), (25, '3'))
+        && pair_eq(by_rec_flag_ba(.A { s: heap_str("heap_rec_flag_a_", "payload_4"), flag: .Yes, next: .B("end") }), (25, '4'))
+        && pair_eq(by_rec_flag_ba(.B(heap_str("heap_rec_flag_b_", "payload_5"))), (25, '5'))
+        && pair_eq(by_rec_flag_outer_is_ab(.A(.Node { s: heap_str("heap_rec_flag_o_", "payload_6"), k: .Yes, next: .End })), (25, '6'))
+        && pair_eq(by_rec_flag_outer_is_ab(.A(.Node { s: heap_str("heap_rec_flag_o_", "payload_7"), k: .No, next: .End })), z)
+        && pair_eq(by_rec_flag_outer_is_ab(.B(heap_str("heap_rec_flag_ob_", "payload_8"))), (26, '8'))
+        && pair_eq(by_rec_flag_outer_is_ba(.A(.Node { s: heap_str("heap_rec_flag_o_", "payload_9"), k: .Yes, next: .End })), (25, '9'))
+        && pair_eq(by_rec_flag_outer_is_ba(.B(heap_str("heap_rec_flag_ob_", "payload_0"))), (26, '0'))
+        && pair_eq(by_rec_flag_outer_match_fb(.A(.Node { s: heap_str("heap_rec_flag_fb_", "payload_a"), k: .Yes, next: .End })), (26, 'a'))
+        && pair_eq(by_rec_flag_outer_match_fb(.A(.Node { s: heap_str("heap_rec_flag_fb_", "payload_b"), k: .No, next: .End })), (126, 'b'))
+        && pair_eq(by_rec_flag_outer_match_fb(.B(heap_str("heap_rec_flag_fb_", "payload_c"))), (26, 'c'))
+        && pair_eq(by_rec_flag_outer_match_fb(.A(.End)), z),
+        2
+    )
+    acc |= bit(
+        by_whole_rec(.Node { flag: true, next: .End }) == 1 && by_whole_rec(.Node { flag: false, next: .End }) == 2 && by_whole_rec(.End) == 1
+        && pair_eq(by_rec_view_flag_ab(.A { s: heap_str("heap_rec_vflag_1_", "payload_1"), flag: fl_yes }), (26, '1'))
+        && pair_eq(by_rec_view_flag_ab(.A { s: heap_str("heap_rec_vflag_2_", "payload_2"), flag: fl_no }), z)
+        && pair_eq(by_rec_view_flag_ab(.B(heap_str("heap_rec_vflag_3_", "payload_3"))), (26, '3'))
+        && pair_eq(by_rec_view_flag_ba(.A { s: heap_str("heap_rec_vflag_4_", "payload_4"), flag: fl_yes }), (26, '4'))
+        && pair_eq(by_rec_view_flag_ba(.B(heap_str("heap_rec_vflag_5_", "payload_5"))), (26, '5'))
+        && by_rec_owned_sub_ab(.A(.T(heap_str("heap_rec_osub_1_", "payload_1")))).len() == 25
+        && by_rec_owned_sub_ab(.B(heap_str("heap_rec_osub_2_", "payload_2"))).len() == 25 && by_rec_owned_sub_ab(.A(.U)).len() == 0
+        && by_rec_owned_sub_ba(.A(.T(heap_str("heap_rec_osub_3_", "payload_3")))).len() == 25
+        && by_rec_owned_sub_ba(.B(heap_str("heap_rec_osub_4_", "payload_4"))).len() == 25
+        && by_rec_pair_sub_ab(.Node { i: .P { a: heap_str("heap_rec_pair_a1_", "payload_1"), b: heap_str("heap_rec_pair_b1_", "payload_2") }, next: .End }) == 52
+        && by_rec_pair_sub_ab(.Other { a: heap_str("heap_rec_pair_a2_", "payload_3"), b: heap_str("heap_rec_pair_b2_", "payload_4") }) == 52
+        && by_rec_pair_sub_ba(.Node { i: .P { a: heap_str("heap_rec_pair_a3_", "payload_5"), b: heap_str("heap_rec_pair_b3_", "payload_6") }, next: .End }) == 52
+        && by_rec_pair_sub_ba(.Other { a: heap_str("heap_rec_pair_a4_", "payload_7"), b: heap_str("heap_rec_pair_b4_", "payload_8") }) == 52
+        && pair_eq(by_rec_sib_ab(.P { r: .A(heap_str("heap_rec_sib_a1_", "payload_1")), flag: .Yes }), (25, '1'))
+        && pair_eq(by_rec_sib_ab(.P { r: .A(heap_str("heap_rec_sib_a2_", "payload_2")), flag: .No }), z)
+        && pair_eq(by_rec_sib_ab(.P { r: .B(heap_str("heap_rec_sib_b1_", "payload_3")), flag: .No }), (25, '3'))
+        && pair_eq(by_rec_sib_ba(.P { r: .A(heap_str("heap_rec_sib_a3_", "payload_4")), flag: .Yes }), (25, '4'))
+        && pair_eq(by_rec_sib_ba(.P { r: .B(heap_str("heap_rec_sib_b2_", "payload_5")), flag: .No }), (25, '5'))
+        && pair_eq(by_rec_sib_split(.A(heap_str("heap_rec_sib_s1_", "payload_6")), .Yes), (25, '6'))
+        && pair_eq(by_rec_sib_split(.A(heap_str("heap_rec_sib_s2_", "payload_7")), .No), z)
+        && pair_eq(by_rec_sib_split(.B(heap_str("heap_rec_sib_s3_", "payload_8")), .No), (25, '8'))
+        && pair_eq(by_rec_sib_rev_ba(.P { flag: .Yes, r: .A(heap_str("heap_rec_srev_1_", "payload_1")) }), (25, '1'))
+        && pair_eq(by_rec_sib_rev_ba(.P { flag: .No, r: .A(heap_str("heap_rec_srev_2_", "payload_2")) }), z)
+        && pair_eq(by_rec_sib_rev_ba(.P { flag: .No, r: .B(heap_str("heap_rec_srev_3_", "payload_3")) }), (25, '3'))
+        && pair_eq(by_rec_sib_rev_ab(.P { flag: .Yes, r: .A(heap_str("heap_rec_srev_4_", "payload_4")) }), (25, '4'))
+        && pair_eq(by_rec_sib_rev_ab(.P { flag: .No, r: .B(heap_str("heap_rec_srev_5_", "payload_5")) }), (25, '5'))
+        && by_whole_wrap_l(.Wrap(.Node { flag: true, next: .End(LinTok { tag: 3 }) })) == 3
+        && by_whole_wrap_l(.Wrap(.Node { flag: false, next: .End(LinTok { tag: 4 }) })) == 14
+        && by_whole_wrap_l(.Wrap(.End(LinTok { tag: 7 }))) == 7
+        && by_whole_wrap_l(.Empty) == 5
+        && by_whole_sib_l(.P { k: true, r: .Node { flag: true, next: .End(LinTok { tag: 1 }) } }) == 11
+        && by_whole_sib_l(.P { k: false, r: .Node { flag: true, next: .End(LinTok { tag: 2 }) } }) == 2
+        && by_whole_sib_l(.P { k: false, r: .Node { flag: false, next: .End(LinTok { tag: 3 }) } }) == 13
+        && by_whole_sib_l(.P { k: false, r: .End(LinTok { tag: 4 }) }) == 4
+        && by_whole_sib_l(.Empty) == 9
+        && by_outer_lin2(.Wrap(.A(LinTok { tag: 21 }))) == 21
+        && by_outer_lin2(.Wrap(.B(LinTok { tag: 22 }))) == 22
+        && by_outer_lin2(.Direct(LinTok { tag: 23 })) == 23,
+        3
+    )
+    let dv_t: Value = .Text(heap_str("heap_double_view_", "text_payload"))
+    let dv_c: Value = .Code(heap_str("heap_double_view_", "code_payload_z"))
+    let dv_n: Value = .Number(7)
+    let v_t1: view Value = dv_t
+    let v_c1: view Value = dv_c
+    let v_n1: view Value = dv_n
+    let dv_r: RecordMsg = .Warn { code: 30, msg: heap_str("heap_double_view_", "record_w") }
+    let v_r1: view RecordMsg = dv_r
+    let f_yes: FlagInner = .A(.Yes)
+    let f_no: FlagInner = .A(.No)
+    let f_b: FlagInner = .B
+    let vf_yes: view FlagInner = f_yes
+    let vf_no: view FlagInner = f_no
+    let vf_b: view FlagInner = f_b
+    acc |= bit(
+        pair_eq(by_double_view_is(v_t1), (29, 'd')) && pair_eq(by_double_view_is(v_c1), (31, 'z')) && pair_eq(by_double_view_is(v_n1), z)
+        && pair_eq(by_double_view_match(v_t1), (29, 'd')) && pair_eq(by_double_view_match(v_c1), (31, 'z')) && pair_eq(by_double_view_match(v_n1), z)
+        && pair_eq(by_double_view_rec(v_r1), (55, 'w'))
+        && by_cons_double_view_fallback(.Own(LinTok { tag: 55 })) == 55
+        && by_cons_double_view_fallback(mk_cons_vv(vf_yes)) == 1
+        && by_cons_double_view_fallback(mk_cons_vv(vf_no)) == 20
+        && by_cons_double_view_fallback(mk_cons_vv(vf_b)) == 30
+        && by_cons_double_view_fallback(.Empty) == 0,
+        4
+    )
+    acc
+}
+"""
+    assert ris_run_status(src) == "ok 31"
+}
+
+test "or-patterns in is dispatch linear bool, text, and multi-integer literals" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum LinFlag { A { t: LinTok, flag: bool }, B(LinTok), Empty }
+priv enum LinName { A { t: LinTok, key: str }, B(LinTok), Empty }
+priv enum LinNum { A { t: LinTok, k: u64 }, B(LinTok), Empty }
+
+priv fn by_lin_flag(move e: LinFlag) -> u64 {
+    if move e is .A { t, flag: true } | .A { t, flag: false } | .B(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_lin_name_ab(move e: LinName) -> u64 {
+    if move e is .A { t, key: "hit" } | .A { t, .. } | .B(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_lin_name_ba(move e: LinName) -> u64 {
+    if move e is .B(t) | .A { t, key: "hit" } | .A { t, .. } { close_tok(move t) } else { 0 }
+}
+priv fn by_lin_num(move e: LinNum) -> u64 {
+    if move e is .A { t, k: 1 } | .A { t, k: 2 } | .A { t, .. } | .B(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_lin_name_dist(move e: LinName) -> u64 {
+    match move e { .A { t, key: "hit" } | .B(t) => close_tok(move t) + 100, .A { t, .. } => close_tok(move t) + 200, .Empty => 0 }
+}
+priv fn by_lin_num_dist(move e: LinNum) -> u64 {
+    match move e { .A { t, k: 1 } | .A { t, k: 2 } | .B(t) => close_tok(move t) + 100, .A { t, .. } => close_tok(move t) + 200, .Empty => 0 }
+}
+
+pub fn entry() -> u64 {
+    let acc: u64 = 0
+    acc |= bit(
+        by_lin_flag(.A { t: LinTok { tag: 71 }, flag: true }) == 71
+        && by_lin_flag(.A { t: LinTok { tag: 72 }, flag: false }) == 72
+        && by_lin_flag(.B(LinTok { tag: 73 })) == 73 && by_lin_flag(.Empty) == 0,
+        0
+    )
+    acc |= bit(
+        by_lin_name_ab(.A { t: LinTok { tag: 81 }, key: "hit" }) == 81
+        && by_lin_name_ab(.A { t: LinTok { tag: 82 }, key: heap_str("heap_lin_name_miss_", "payload_m") }) == 82
+        && by_lin_name_ab(.B(LinTok { tag: 83 })) == 83 && by_lin_name_ab(.Empty) == 0
+        && by_lin_name_ba(.A { t: LinTok { tag: 84 }, key: "hit" }) == 84
+        && by_lin_name_ba(.A { t: LinTok { tag: 85 }, key: heap_str("heap_lin_name_miss_", "payload_n") }) == 85
+        && by_lin_name_ba(.B(LinTok { tag: 86 })) == 86
+        && by_lin_name_dist(.A { t: LinTok { tag: 1 }, key: "hit" }) == 101
+        && by_lin_name_dist(.A { t: LinTok { tag: 2 }, key: heap_str("heap_lin_name_miss_", "payload_o") }) == 202
+        && by_lin_name_dist(.B(LinTok { tag: 3 })) == 103 && by_lin_name_dist(.Empty) == 0,
+        1
+    )
+    acc |= bit(
+        by_lin_num(.A { t: LinTok { tag: 91 }, k: 1 }) == 91 && by_lin_num(.A { t: LinTok { tag: 92 }, k: 2 }) == 92
+        && by_lin_num(.A { t: LinTok { tag: 93 }, k: 99 }) == 93 && by_lin_num(.B(LinTok { tag: 94 })) == 94 && by_lin_num(.Empty) == 0
+        && by_lin_num_dist(.A { t: LinTok { tag: 4 }, k: 1 }) == 104 && by_lin_num_dist(.A { t: LinTok { tag: 5 }, k: 2 }) == 105
+        && by_lin_num_dist(.A { t: LinTok { tag: 6 }, k: 99 }) == 206 && by_lin_num_dist(.B(LinTok { tag: 7 })) == 107 && by_lin_num_dist(.Empty) == 0,
+        2
+    )
+    acc
+}
+"""
+    assert ris_run_status(src) == "ok 7"
+}
+
+test "or-patterns in is and match execute across mixed fills, linear ancestors, and guards" {
+    let src = """
+${RIS_OR_PRELUDE}
+priv enum E5 { A(str), B(str), D }
+priv struct H5 { a: E5, k: u64 }
+priv enum E6 { A(str), B, C(str) }
+priv enum E7 { A(str), B }
+priv enum E8 { A { s: str, flag: bool }, B, C(str) }
+priv enum RecG { A { s: str, flag: bool }, B(str), G, Next(RecG) }
+priv enum RecC { A { s: str, flag: bool }, B(str), C(str), Next(RecC) }
+priv enum LeafT { X(LinTok), Y(LinTok) }
+priv linear enum MidLin { Wrap(LeafT), Direct(LinTok) }
+priv enum TopLin { In(MidLin), Out(LinTok) }
+priv enum InnerS { A(LinTok), B(LinTok) }
+priv linear struct ShellS { e: InnerS }
+priv enum OuterS { Wrap(ShellS), Direct(LinTok) }
+priv linear enum OuterG { Wrap(InnerS), G }
+priv linear enum OuterG2 { Direct(LinTok), Other(LinTok), Wrap(InnerS), G }
+priv enum OuterA { Wrap(InnerS), Direct(LinTok) }
+priv enum EnG { A(str), B(str), C(str), D }
+priv linear struct ShellT { t: LinTok }
+priv enum EShell { A(ShellT), B(ShellT), G }
+priv enum EShell2 { X(str), Y(str), A(ShellT), G }
+priv struct HoldI { i: InnerS }
+priv enum WrapH { P { x: HoldI, y: HoldI }, Empty }
+priv linear enum OuterGN { Wrap(InnerS), G(u64) }
+priv linear enum OuterGS { Wrap(InnerS), G(str) }
+priv enum RecGN { A { s: str, flag: bool }, B(str), G(u64), Next(RecGN) }
+priv enum RecGS { A { s: str, flag: bool }, B(str), G(str), Next(RecGS) }
+priv enum RecA { A(str), Next(RecA), End }
+priv struct HoldR { r: RecA }
+priv enum WrapR { P { x: HoldR, y: HoldR }, Empty }
+priv enum RecM { A(str), B(str), Next(RecM), End }
+priv struct PairH { x: HoldI, y: HoldI }
+priv struct PairR { x: HoldR, y: HoldR }
+priv struct BoxR { r: RecA, k: u64 }
+priv struct HNum { n: u64 }
+priv enum EViewLin { A { h: view HNum, t: LinTok, s: str }, B { h: view HNum, t: LinTok, s: str } }
+priv struct HLinS { t: LinTok, s: str }
+priv enum EHLin { A(HLinS), B(HLinS) }
+priv struct PViewT { s: str, t: view LinTok }
+priv enum EPView { A(PViewT), B(PViewT), Next(EPView) }
+priv struct VHold { h: HLinS }
+priv enum EViewLin2 { A { v: view VHold, t: LinTok }, B { v: view VHold, t: LinTok } }
+priv linear enum EHLinNom { A(HLinS), B(HLinS) }
+priv enum EHLinRec { A(HLinS), B(HLinS), Next(EHLinRec) }
+priv enum VInnerH { A(HLinS), B(HLinS) }
+priv enum ConsVH { Own(LinTok), Br(view VInnerH), Empty }
+priv enum VHitH { Hit(HLinS) }
+priv enum OutVHitH { A { v: view VHitH, t: LinTok }, B { v: view VHitH, t: LinTok } }
+priv enum InXY { X(u64), Y(u64) }
+priv linear enum OutLinXY { A { v: view InXY, t: LinTok }, B { v: view InXY, t: LinTok } }
+priv enum OutRecXY { A(view InXY), B(view InXY), Next(OutRecXY) }
+priv linear enum OutWrapG { Wrap(VInnerH), G(HLinS) }
+priv struct VBoxH { inner: VInnerH }
+priv enum ConsVBH { Own(LinTok), Br(view VBoxH), Empty }
+priv enum InHC { A(HLinS), B(HLinS), C(u64) }
+priv linear enum OutWrapGC { Wrap(InHC), G(HLinS) }
+priv linear enum OutHV { A { h: HLinS, v: view HNum }, B { h: HLinS, v: view HNum } }
+priv linear enum OutVH { A { v: view HNum, h: HLinS }, B { v: view HNum, h: HLinS } }
+priv enum ItemI { T(str), U }
+priv enum PairW { P { x: ItemI, y: ItemI }, Empty }
+priv fn take_e7(move e: E7) -> u64 {
+    match move e { .A(s) => s.len(), .B => 1 }
+}
+priv fn take_item_i(move i: ItemI) -> u64 {
+    match move i { .T(s) => s.len(), .U => 1 }
+}
+priv fn by_e5_field_ab(move h: H5, move b: E5) -> (u64, u8) {
+    match (h.a, b) { (.A(s), _) | (.D, .B(s)) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_e5_field_ba(move h: H5, move b: E5) -> (u64, u8) {
+    match (h.a, b) { (.D, .B(s)) | (.A(s), _) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_e5_join(c: bool, move a: E5, move b: E5, move d: E5) -> (u64, u8) {
+    match (if c { a } else { b }, d) { (.A(s), _) | (.D, .B(s)) => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn by_e6_ab(move a: E6, b: E6) -> (u64, u8) {
+    match (move a, b) { (.A(s), _) | (.B, .A(s)) => (s.len(), last_byte(s)), (.C(t), _) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_e6_ba(move a: E6, b: E6) -> (u64, u8) {
+    match (move a, b) { (.B, .A(s)) | (.A(s), _) => (s.len(), last_byte(s)), (.C(t), _) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_e7_live(move a: E7, move b: E7) -> u64 {
+    let n = match (move a, b) { (.A(s), _) | (.B, .A(s)) => s.len(), _ => 0 }
+    n + take_e7(move b)
+}
+priv fn by_e8_ab(move a: E8, b: E8) -> (u64, u8) {
+    match (move a, b) { (.A { s, flag: true }, _) | (.B, .A { s, flag: true }) => (s.len(), last_byte(s)), (.C(t), _) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_e8_ba(move a: E8, b: E8) -> (u64, u8) {
+    match (move a, b) { (.B, .A { s, flag: true }) | (.A { s, flag: true }, _) => (s.len(), last_byte(s)), (.C(t), _) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_rec_g_unit(gate: bool, move r: RecG) -> (u64, u8) {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s), .G if gate => (1, 'g'), _ => (0, 0) }
+}
+priv fn by_rec_g_wild_ab(gate: bool, move r: RecG) -> (u64, u8) {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s), _ if gate => (1, 'w'), _ => (0, 0) }
+}
+priv fn by_rec_g_wild_ba(gate: bool, move r: RecG) -> (u64, u8) {
+    match move r { .B(s) | .A { s, flag: true } => take_str_pair(move s), _ if gate => (1, 'w'), _ => (0, 0) }
+}
+priv fn by_rec_c_ab(gate: bool, move r: RecC) -> (u64, u8) {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s), .C(_) if gate => (1, 'c'), .C(t) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_rec_c_ba(gate: bool, move r: RecC) -> (u64, u8) {
+    match move r { .B(s) | .A { s, flag: true } => take_str_pair(move s), .C(_) if gate => (1, 'c'), .C(t) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_top_lin(move e: TopLin) -> u64 {
+    if move e is .In(.Wrap(.X(t))) | .In(.Wrap(.Y(t))) | .In(.Direct(t)) | .Out(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_shell_s(move o: OuterS) -> u64 {
+    if move o is .Wrap(ShellS { e: .A(t) }) | .Wrap(ShellS { e: .B(t) }) | .Direct(t) { close_tok(move t) } else { 0 }
+}
+priv fn by_outer_g(gate: bool, move o: OuterG) -> u64 {
+    match move o { .Wrap(.A(t)) => close_tok(move t), .Wrap(.B(t)) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn by_outer_g_or_ab(gate: bool, move o: OuterG) -> u64 {
+    match move o { .Wrap(.A(t)) | .Wrap(.B(t)) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn by_outer_g_or_ba(gate: bool, move o: OuterG) -> u64 {
+    match move o { .Wrap(.B(t)) | .Wrap(.A(t)) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn by_outer_g2(gate: bool, move o: OuterG2) -> u64 {
+    match move o { .Direct(t) | .Other(t) => close_tok(move t), .Wrap(.A(t)) => close_tok(move t), .Wrap(.B(t)) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn take_inner_s(move i: InnerS) -> u64 {
+    match move i { .A(t) | .B(t) => close_tok(move t) }
+}
+priv fn by_outer_a_ab(move o: OuterA) -> u64 {
+    match move o { .Wrap(.A(t)) | .Direct(t) => close_tok(move t), .Wrap(rest) => take_inner_s(move rest) + 100 }
+}
+priv fn by_outer_a_ba(move o: OuterA) -> u64 {
+    match move o { .Direct(t) | .Wrap(.A(t)) => close_tok(move t), .Wrap(rest) => take_inner_s(move rest) + 100 }
+}
+priv fn by_eng(gate: bool, move e: EnG) -> (u64, u8) {
+    match move e { .A(s) | .B(s) => take_str_pair(move s), .C(t) if gate => (t.len(), last_byte(t)), _ => (0, 0) }
+}
+priv fn by_eng_unit_guard(gate: bool, move e: EnG) -> (u64, u8) {
+    match move e { .A(s) | .B(s) => take_str_pair(move s), .C(_) if gate => (1, 'c'), .C(t) => take_str_pair(move t), _ => (0, 0) }
+}
+priv fn by_eshell_ab(gate: bool, move e: EShell) -> u64 {
+    match move e { .A(ShellT { t }) | .B(ShellT { t }) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn by_eshell_ba(gate: bool, move e: EShell) -> u64 {
+    match move e { .B(ShellT { t }) | .A(ShellT { t }) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn by_eshell2(gate: bool, move e: EShell2) -> u64 {
+    match move e { .X(s) | .Y(s) => take_str_pair(move s).0, .A(ShellT { t }) => close_tok(move t), .G if gate => 1, .G => 0 }
+}
+priv fn take_hold_i(move h: HoldI) -> u64 {
+    match move h.i { .A(t) | .B(t) => close_tok(move t) }
+}
+priv fn by_wrap_h(move w: WrapH) -> u64 {
+    if move w is .P { x: HoldI { i: .A(t) }, y: rest } | .P { x: rest, y: HoldI { i: .A(t) } } | .P { x: rest, y: HoldI { i: .B(t) } } {
+        close_tok(move t) * 100 + take_hold_i(move rest)
+    } else { 0 }
+}
+priv fn by_outer_gn(move o: OuterGN) -> u64 {
+    match move o { .Wrap(.A(t)) | .Wrap(.B(t)) => close_tok(move t), .G(n) if n > 0 => n, .G(_) => 0 }
+}
+priv fn by_rec_gn(move r: RecGN) -> (u64, u8) {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s), .G(n) if n > 0 => (n, 'g'), _ => (0, 0) }
+}
+priv fn by_outer_gs(move o: OuterGS) -> u64 {
+    match move o { .Wrap(.A(t)) | .Wrap(.B(t)) => close_tok(move t), .G(s) if s.len() > 0 => take_str_pair(move s).0, .G(_) => 0 }
+}
+priv fn by_rec_gs(move r: RecGS) -> (u64, u8) {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s), .G(s) if s.len() > 0 => take_str_pair(move s), _ => (0, 0) }
+}
+priv fn take_hold_r(move h: HoldR) -> u64 {
+    match move h.r { .A(s) => take_str_pair(move s).0, _ => 1 }
+}
+priv fn by_wrap_r_ab(move w: WrapR) -> (u64, u8) {
+    if move w is .P { x: HoldR { r: .A(s) }, y: rest } | .P { x: rest, y: HoldR { r: .A(s) } } {
+        let p = take_str_pair(move s)
+        (p.0 + take_hold_r(move rest), p.1)
+    } else { (0, 0) }
+}
+priv fn by_wrap_r_ba(move w: WrapR) -> (u64, u8) {
+    if move w is .P { x: rest, y: HoldR { r: .A(s) } } | .P { x: HoldR { r: .A(s) }, y: rest } {
+        let p = take_str_pair(move s)
+        (p.0 + take_hold_r(move rest), p.1)
+    } else { (0, 0) }
+}
+priv fn take_rec_m(move r: RecM) -> u64 {
+    match move r { .A(s) | .B(s) => s.len(), .Next(_) => 2, .End => 3 }
+}
+priv fn by_rec_m(move r: RecM) -> u64 {
+    match move r { .A(s) | .B(s) => take_str_pair(move s).0, other => take_rec_m(move other) }
+}
+priv fn take_outer_g(move o: OuterG) -> u64 {
+    match move o { .Wrap(.A(t)) | .Wrap(.B(t)) => close_tok(move t), .G => 2 }
+}
+priv fn by_outer_g_fb_ab(gate: bool, move o: OuterG) -> u64 {
+    match move o { .Wrap(.A(t)) | .Wrap(.B(t)) => close_tok(move t), .G if gate => 1, other => take_outer_g(move other) }
+}
+priv fn by_outer_g_fb_ba(gate: bool, move o: OuterG) -> u64 {
+    match move o { .Wrap(.B(t)) | .Wrap(.A(t)) => close_tok(move t), .G if gate => 1, other => take_outer_g(move other) }
+}
+priv fn take_rec_g(move r: RecG) -> u64 {
+    match move r { .A { s, .. } | .B(s) => s.len(), .G => 2, .Next(_) => 3 }
+}
+priv fn by_rec_g_fb_ab(gate: bool, move r: RecG) -> u64 {
+    match move r { .A { s, flag: true } | .B(s) => take_str_pair(move s).0, .G if gate => 1, other => take_rec_g(move other) }
+}
+priv fn by_rec_g_fb_ba(gate: bool, move r: RecG) -> u64 {
+    match move r { .B(s) | .A { s, flag: true } => take_str_pair(move s).0, .G if gate => 1, other => take_rec_g(move other) }
+}
+priv fn by_wrap_h_guarded_ab(gate: bool, move w: WrapH) -> u64 {
+    match move w {
+        .P { x: HoldI { i: .A(t) }, y: rest } | .P { x: rest, y: HoldI { i: .A(t) } } | .P { x: rest, y: HoldI { i: .B(t) } } =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+        .Empty if gate => 1,
+        .Empty => 0,
+    }
+}
+priv fn by_wrap_h_guarded_ba(gate: bool, move w: WrapH) -> u64 {
+    match move w {
+        .P { x: rest, y: HoldI { i: .A(t) } } | .P { x: rest, y: HoldI { i: .B(t) } } | .P { x: HoldI { i: .A(t) }, y: rest } =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+        .Empty if gate => 1,
+        .Empty => 0,
+    }
+}
+priv fn by_pair_h_ab(move p: PairH) -> u64 {
+    match move p {
+        PairH { x: HoldI { i: .A(t) }, y: rest } | PairH { x: rest, y: HoldI { i: .A(t) } } | PairH { x: rest, y: HoldI { i: .B(t) } } =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+    }
+}
+priv fn by_pair_h_ba(move p: PairH) -> u64 {
+    match move p {
+        PairH { x: rest, y: HoldI { i: .A(t) } } | PairH { x: rest, y: HoldI { i: .B(t) } } | PairH { x: HoldI { i: .A(t) }, y: rest } =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+    }
+}
+priv fn by_pair_h_guarded_ab(gate: bool, move p: PairH) -> u64 {
+    match move p {
+        PairH { x: HoldI { i: .A(t) }, y: rest } | PairH { x: rest, y: HoldI { i: .A(t) } } if gate =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+        PairH { x: HoldI { i: .A(t) }, y } => close_tok(move t) * 10 + take_hold_i(move y),
+        PairH { x: HoldI { i: .B(t) }, y } => close_tok(move t) * 10 + take_hold_i(move y),
+    }
+}
+priv fn by_pair_h_guarded_ba(gate: bool, move p: PairH) -> u64 {
+    match move p {
+        PairH { x: rest, y: HoldI { i: .A(t) } } | PairH { x: HoldI { i: .A(t) }, y: rest } if gate =>
+            close_tok(move t) * 100 + take_hold_i(move rest),
+        PairH { x: HoldI { i: .A(t) }, y } => close_tok(move t) * 10 + take_hold_i(move y),
+        PairH { x: HoldI { i: .B(t) }, y } => close_tok(move t) * 10 + take_hold_i(move y),
+    }
+}
+priv fn by_pair_r_ab(move p: PairR) -> (u64, u8) {
+    match move p {
+        PairR { x: HoldR { r: .A(s) }, y: rest } | PairR { x: rest, y: HoldR { r: .A(s) } } => {
+            let pr = take_str_pair(move s)
+            (pr.0 + take_hold_r(move rest), pr.1)
+        }
+        _ => (0, 0),
+    }
+}
+priv fn by_pair_r_ba(move p: PairR) -> (u64, u8) {
+    match move p {
+        PairR { x: rest, y: HoldR { r: .A(s) } } | PairR { x: HoldR { r: .A(s) }, y: rest } => {
+            let pr = take_str_pair(move s)
+            (pr.0 + take_hold_r(move rest), pr.1)
+        }
+        _ => (0, 0),
+    }
+}
+priv fn take_box_r(move b: BoxR) -> u64 {
+    b.k + take_hold_r(HoldR { r: move b.r })
+}
+priv fn by_box_r(move b: BoxR) -> u64 {
+    match move b {
+        BoxR { r: .A(s), k: 1 } | BoxR { r: .A(s), k: 2 } => take_str_pair(move s).0,
+        other => take_box_r(move other),
+    }
+}
+priv fn by_e_view_lin(move e: EViewLin) -> u64 {
+    if move e is .A { h: HNum { n }, t, .. } | .B { h: HNum { n }, t, .. } { n + close_tok(move t) } else { 0 }
+}
+priv fn drain_h_lin_s(move h: HLinS) -> u64 {
+    let HLinS { t, s } = move h
+    close_tok(move t) * 100 + s.len()
+}
+priv fn by_e_h_lin(move e: EHLin) -> u64 {
+    match move e {
+        .A(h) | .B(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .A(h) | .B(h) => drain_h_lin_s(move h),
+    }
+}
+priv fn take_p_view(move p: PViewT) -> u64 {
+    p.s.len() * 100 + p.t.tag
+}
+priv fn by_ep_fresh(move p: PViewT) -> u64 {
+    if EPView.A(move p) is .A(q) | .B(q) { take_p_view(move q) } else { 0 }
+}
+priv fn by_ep_move(move e: EPView) -> u64 {
+    if move e is .A(q) | .B(q) { take_p_view(move q) } else { 0 }
+}
+priv fn by_ep_match(move p: PViewT) -> u64 {
+    match EPView.A(move p) { .A(q) | .B(q) => take_p_view(move q), _ => 0 }
+}
+priv fn by_ep_join(gate: bool, move a: EPView, move b: EPView) -> u64 {
+    if (if gate { move a } else { move b }) is .A(q) | .B(q) { take_p_view(move q) } else { 0 }
+}
+priv fn by_ep_let_move(move e: EPView) -> u64 {
+    let .A(q) | .B(q) = move e else { return 0 }
+    take_p_view(move q)
+}
+priv fn by_ep_let_fresh(move p: PViewT) -> u64 {
+    let .B(q) | .A(q) = EPView.A(move p) else { return 0 }
+    take_p_view(move q)
+}
+priv fn by_ep_split_move(move e: EPView, k: u64) -> u64 {
+    match (move e, k) { (.A(q), _) | (.B(q), _) => take_p_view(move q), _ => 0 }
+}
+priv fn by_ep_split_fresh(move p: PViewT, k: u64) -> u64 {
+    match (EPView.A(move p), k) { (.B(q), _) | (.A(q), _) => take_p_view(move q), _ => 0 }
+}
+priv fn by_e_view_lin2(move e: EViewLin2) -> u64 {
+    if move e is .A { v: VHold { h }, t } | .B { v: VHold { h }, t } { h.s.len() * 100 + close_tok(move t) } else { 0 }
+}
+priv fn by_e_h_lin_nom(move e: EHLinNom) -> u64 {
+    match move e {
+        .A(h) | .B(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .A(h) | .B(h) => drain_h_lin_s(move h),
+    }
+}
+priv fn by_e_h_lin_rec(move e: EHLinRec) -> u64 {
+    match move e {
+        .A(h) | .B(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .A(h) | .B(h) => drain_h_lin_s(move h),
+        .Next(n) => by_e_h_lin_rec(move n) + 10,
+    }
+}
+priv fn by_cons_vh_ab(move c: ConsVH) -> u64 {
+    match move c { .Own(t) => close_tok(move t), .Br(.A(h)) | .Br(.B(h)) => h.s.len(), .Empty => 0 }
+}
+priv fn by_cons_vh_ba(move c: ConsVH) -> u64 {
+    match move c { .Own(t) => close_tok(move t), .Br(.B(h)) | .Br(.A(h)) => h.s.len(), .Empty => 0 }
+}
+priv fn by_cons_vh_is(c: ConsVH) -> u64 {
+    if c is .Br(.A(h)) | .Br(.B(h)) { h.s.len() } else { 0 }
+}
+priv fn by_out_vhit_is(move e: OutVHitH) -> u64 {
+    if move e is .A { v: .Hit(h), t } | .B { v: .Hit(h), t } { h.s.len() * 100 + close_tok(move t) } else { 0 }
+}
+priv fn by_out_lin_xy(move e: OutLinXY) -> u64 {
+    match move e { .A { v: .X(n), t } | .A { v: .Y(n), t } | .B { v: .X(n), t } | .B { v: .Y(n), t } => n + close_tok(move t) }
+}
+priv fn by_out_rec_xy(move e: OutRecXY) -> u64 {
+    match move e { .A(.X(n)) | .A(.Y(n)) | .B(.X(n)) | .B(.Y(n)) => n, .Next(_) => 0 }
+}
+priv fn by_out_wrap_g(move o: OutWrapG) -> u64 {
+    match move o {
+        .Wrap(.A(h)) | .Wrap(.B(h)) => drain_h_lin_s(move h),
+        .G(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .G(h) => drain_h_lin_s(move h),
+    }
+}
+priv fn by_cons_vbh(move c: ConsVBH) -> u64 {
+    match move c {
+        .Own(t) => close_tok(move t),
+        .Br(VBoxH { inner: .A(h) }) | .Br(VBoxH { inner: .B(h) }) => h.s.len(),
+        .Empty => 0,
+    }
+}
+priv fn by_out_wrap_gc(move o: OutWrapGC) -> u64 {
+    match move o {
+        .Wrap(.A(h)) | .Wrap(.B(h)) => drain_h_lin_s(move h),
+        .Wrap(.C(n)) if n > 0 => n,
+        .Wrap(.C(_)) => 0,
+        .G(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .G(h) => drain_h_lin_s(move h),
+    }
+}
+priv fn by_out_wrap_gc_sep(move o: OutWrapGC) -> u64 {
+    match move o {
+        .Wrap(.A(h)) => drain_h_lin_s(move h),
+        .Wrap(.B(h)) => drain_h_lin_s(move h) + 1,
+        .Wrap(.C(n)) if n > 0 => n,
+        .Wrap(.C(_)) => 0,
+        .G(h) if h.s.len() > 0 => drain_h_lin_s(move h) + 1000,
+        .G(h) => drain_h_lin_s(move h),
+    }
+}
+priv fn by_out_hv(move e: OutHV) -> u64 {
+    match move e {
+        .A { h, v: HNum { n } } | .B { h, v: HNum { n } } if h.s.len() > 0 => drain_h_lin_s(move h) + n + 1000,
+        .A { h, v: HNum { n } } | .B { h, v: HNum { n } } => drain_h_lin_s(move h) + n,
+    }
+}
+priv fn by_out_vh(move e: OutVH) -> u64 {
+    match move e {
+        .A { v: HNum { n }, h } | .B { v: HNum { n }, h } if h.s.len() > 0 => drain_h_lin_s(move h) + n + 1000,
+        .A { v: HNum { n }, h } | .B { v: HNum { n }, h } => drain_h_lin_s(move h) + n,
+    }
+}
+priv fn by_pair_w_ab(move w: PairW) -> (u64, u8) {
+    if move w is .P { x: .T(s), y: rest } | .P { x: rest, y: .T(s) } { (take_item_i(move rest), last_byte(s)) } else { (0, 0) }
+}
+priv fn by_pair_w_ba(move w: PairW) -> (u64, u8) {
+    if move w is .P { x: rest, y: .T(s) } | .P { x: .T(s), y: rest } { (take_item_i(move rest), last_byte(s)) } else { (0, 0) }
+}
+pub fn entry() -> u64 {
+    let z: (u64, u8) = (0, 0)
+    let ok = pair_eq(by_e5_field_ab(H5 { a: .A(heap_str("heap_e5_f1_", "payload_1")), k: 1 }, .D), (20, '1'))
+        && pair_eq(by_e5_field_ab(H5 { a: .D, k: 2 }, .B(heap_str("heap_e5_f2_", "payload_2"))), (20, '2'))
+        && pair_eq(by_e5_field_ba(H5 { a: .A(heap_str("heap_e5_f3_", "payload_3")), k: 3 }, .D), (20, '3'))
+        && pair_eq(by_e5_field_ba(H5 { a: .D, k: 4 }, .B(heap_str("heap_e5_f4_", "payload_4"))), (20, '4'))
+        && pair_eq(by_e5_join(true, .A(heap_str("heap_e5_j1_", "payload_5")), .D, .D), (20, '5'))
+        && pair_eq(by_e5_join(false, .A("unused"), .D, .B(heap_str("heap_e5_j2_", "payload_6"))), (20, '6'))
+        && pair_eq(by_e6_ab(.A(heap_str("heap_e6_a1_", "payload_1")), .B), (20, '1'))
+        && pair_eq(by_e6_ab(.B, .A(heap_str("heap_e6_a2_", "payload_2"))), (20, '2'))
+        && pair_eq(by_e6_ab(.C(heap_str("heap_e6_c1_", "payload_3")), .B), (20, '3'))
+        && pair_eq(by_e6_ba(.A(heap_str("heap_e6_a3_", "payload_4")), .B), (20, '4'))
+        && pair_eq(by_e6_ba(.B, .A(heap_str("heap_e6_a4_", "payload_5"))), (20, '5'))
+        && pair_eq(by_e6_ba(.C(heap_str("heap_e6_c2_", "payload_6")), .B), (20, '6'))
+        && by_e7_live(.A(heap_str("heap_e7_a1_", "payload_1")), .A(heap_str("heap_e7_b1_", "payload_2"))) == 40
+        && by_e7_live(.B, .A(heap_str("heap_e7_b2_", "payload_3"))) == 40
+        && pair_eq(by_e8_ab(.A { s: heap_str("heap_e8_a1_", "payload_1"), flag: true }, .B), (20, '1'))
+        && pair_eq(by_e8_ab(.B, .A { s: heap_str("heap_e8_b1_", "payload_2"), flag: true }), (20, '2'))
+        && pair_eq(by_e8_ab(.C(heap_str("heap_e8_c1_", "payload_3")), .B), (20, '3'))
+        && pair_eq(by_e8_ab(.A { s: heap_str("heap_e8_a2_", "payload_4"), flag: false }, .B), z)
+        && pair_eq(by_e8_ba(.A { s: heap_str("heap_e8_a3_", "payload_5"), flag: true }, .B), (20, '5'))
+        && pair_eq(by_e8_ba(.B, .A { s: heap_str("heap_e8_b2_", "payload_6"), flag: true }), (20, '6'))
+        && pair_eq(by_e8_ba(.C(heap_str("heap_e8_c2_", "payload_7")), .B), (20, '7'))
+        && pair_eq(by_rec_g_unit(true, .A { s: heap_str("heap_rg_a1_", "payload_1"), flag: true }), (20, '1'))
+        && pair_eq(by_rec_g_unit(false, .B(heap_str("heap_rg_b1_", "payload_2"))), (20, '2'))
+        && pair_eq(by_rec_g_unit(true, .G), (1, 'g'))
+        && pair_eq(by_rec_g_unit(false, .G), z)
+        && pair_eq(by_rec_g_wild_ab(true, .A { s: heap_str("heap_rg_w1_", "payload_3"), flag: true }), (20, '3'))
+        && pair_eq(by_rec_g_wild_ab(true, .A { s: heap_str("heap_rg_w2_", "payload_4"), flag: false }), (1, 'w'))
+        && pair_eq(by_rec_g_wild_ab(true, .B(heap_str("heap_rg_w3_", "payload_5"))), (20, '5'))
+        && pair_eq(by_rec_g_wild_ba(false, .A { s: heap_str("heap_rg_w4_", "payload_6"), flag: true }), (20, '6'))
+        && pair_eq(by_rec_g_wild_ba(true, .B(heap_str("heap_rg_w5_", "payload_7"))), (20, '7'))
+        && pair_eq(by_rec_c_ab(true, .A { s: heap_str("heap_rc_a1_", "payload_1"), flag: true }), (20, '1'))
+        && pair_eq(by_rec_c_ab(true, .B(heap_str("heap_rc_b1_", "payload_2"))), (20, '2'))
+        && pair_eq(by_rec_c_ab(true, .C(heap_str("heap_rc_c1_", "payload_3"))), (1, 'c'))
+        && pair_eq(by_rec_c_ab(false, .C(heap_str("heap_rc_c2_", "payload_4"))), (20, '4'))
+        && pair_eq(by_rec_c_ba(false, .A { s: heap_str("heap_rc_a2_", "payload_5"), flag: true }), (20, '5'))
+        && pair_eq(by_rec_c_ba(false, .C(heap_str("heap_rc_c3_", "payload_6"))), (20, '6'))
+        && by_top_lin(.In(.Wrap(.X(LinTok { tag: 11 })))) == 11
+        && by_top_lin(.In(.Wrap(.Y(LinTok { tag: 12 })))) == 12
+        && by_top_lin(.In(.Direct(LinTok { tag: 13 }))) == 13
+        && by_top_lin(.Out(LinTok { tag: 14 })) == 14
+        && by_shell_s(.Wrap(ShellS { e: .A(LinTok { tag: 21 }) })) == 21
+        && by_shell_s(.Wrap(ShellS { e: .B(LinTok { tag: 22 }) })) == 22
+        && by_shell_s(.Direct(LinTok { tag: 23 })) == 23
+        && by_outer_g(true, .Wrap(.A(LinTok { tag: 31 }))) == 31
+        && by_outer_g(false, .Wrap(.B(LinTok { tag: 32 }))) == 32
+        && by_outer_g(true, .G) == 1
+        && by_outer_g(false, .G) == 0
+        && by_outer_g_or_ab(true, .Wrap(.A(LinTok { tag: 33 }))) == 33
+        && by_outer_g_or_ab(false, .Wrap(.B(LinTok { tag: 34 }))) == 34
+        && by_outer_g_or_ab(true, .G) == 1
+        && by_outer_g_or_ba(false, .Wrap(.A(LinTok { tag: 35 }))) == 35
+        && by_outer_g_or_ba(true, .Wrap(.B(LinTok { tag: 36 }))) == 36
+        && by_outer_g2(true, .Direct(LinTok { tag: 41 })) == 41
+        && by_outer_g2(false, .Other(LinTok { tag: 42 })) == 42
+        && by_outer_g2(true, .Wrap(.A(LinTok { tag: 43 }))) == 43
+        && by_outer_g2(false, .Wrap(.B(LinTok { tag: 44 }))) == 44
+        && by_outer_g2(true, .G) == 1
+        && by_outer_a_ab(.Wrap(.A(LinTok { tag: 51 }))) == 51
+        && by_outer_a_ab(.Wrap(.B(LinTok { tag: 52 }))) == 152
+        && by_outer_a_ab(.Direct(LinTok { tag: 53 })) == 53
+        && by_outer_a_ba(.Wrap(.A(LinTok { tag: 54 }))) == 54
+        && by_outer_a_ba(.Wrap(.B(LinTok { tag: 55 }))) == 155
+        && by_outer_a_ba(.Direct(LinTok { tag: 56 })) == 56
+        && pair_eq(by_eng(true, .A(heap_str("heap_eg_a1_", "payload_1"))), (20, '1'))
+        && pair_eq(by_eng(false, .B(heap_str("heap_eg_b1_", "payload_2"))), (20, '2'))
+        && pair_eq(by_eng(true, .C(heap_str("heap_eg_c1_", "payload_3"))), (20, '3'))
+        && pair_eq(by_eng(false, .C(heap_str("heap_eg_c2_", "payload_4"))), z)
+        && pair_eq(by_eng_unit_guard(true, .A(heap_str("heap_egu_a_", "payload_1"))), (20, '1'))
+        && pair_eq(by_eng_unit_guard(false, .B(heap_str("heap_egu_b_", "payload_2"))), (20, '2'))
+        && pair_eq(by_eng_unit_guard(true, .C(heap_str("heap_egu_c1", "payload_3"))), (1, 'c'))
+        && pair_eq(by_eng_unit_guard(false, .C(heap_str("heap_egu_c2", "payload_4"))), (20, '4'))
+        && by_eshell_ab(true, .A(ShellT { t: LinTok { tag: 61 } })) == 61
+        && by_eshell_ab(false, .B(ShellT { t: LinTok { tag: 62 } })) == 62
+        && by_eshell_ab(true, .G) == 1
+        && by_eshell_ba(false, .A(ShellT { t: LinTok { tag: 63 } })) == 63
+        && by_eshell_ba(true, .B(ShellT { t: LinTok { tag: 64 } })) == 64
+        && by_eshell2(true, .X(heap_str("heap_es2_x_", "payload_1"))) == 20
+        && by_eshell2(false, .Y(heap_str("heap_es2_y_", "payload_2"))) == 20
+        && by_eshell2(true, .A(ShellT { t: LinTok { tag: 65 } })) == 65
+        && by_eshell2(true, .G) == 1
+        && by_wrap_h(.P { x: HoldI { i: .A(LinTok { tag: 1 }) }, y: HoldI { i: .A(LinTok { tag: 2 }) } }) == 102
+        && by_wrap_h(.P { x: HoldI { i: .A(LinTok { tag: 3 }) }, y: HoldI { i: .B(LinTok { tag: 4 }) } }) == 304
+        && by_wrap_h(.P { x: HoldI { i: .B(LinTok { tag: 5 }) }, y: HoldI { i: .A(LinTok { tag: 6 }) } }) == 605
+        && by_wrap_h(.P { x: HoldI { i: .B(LinTok { tag: 7 }) }, y: HoldI { i: .B(LinTok { tag: 8 }) } }) == 807
+        && by_wrap_h(.Empty) == 0
+        && by_outer_gn(.Wrap(.A(LinTok { tag: 71 }))) == 71
+        && by_outer_gn(.Wrap(.B(LinTok { tag: 72 }))) == 72
+        && by_outer_gn(.G(9)) == 9
+        && by_outer_gn(.G(0)) == 0
+        && pair_eq(by_rec_gn(.A { s: heap_str("heap_rgn_a_", "payload_1"), flag: true }), (20, '1'))
+        && pair_eq(by_rec_gn(.B(heap_str("heap_rgn_b_", "payload_2"))), (20, '2'))
+        && pair_eq(by_rec_gn(.G(17)), (17, 'g'))
+        && pair_eq(by_rec_gn(.G(0)), z)
+        && by_outer_gs(.Wrap(.A(LinTok { tag: 81 }))) == 81
+        && by_outer_gs(.Wrap(.B(LinTok { tag: 82 }))) == 82
+        && by_outer_gs(.G(heap_str("heap_ogs_1_", "payload_1"))) == 20
+        && by_outer_gs(.G("")) == 0
+        && pair_eq(by_rec_gs(.A { s: heap_str("heap_rgs_a_", "payload_1"), flag: true }), (20, '1'))
+        && pair_eq(by_rec_gs(.B(heap_str("heap_rgs_b_", "payload_2"))), (20, '2'))
+        && pair_eq(by_rec_gs(.G(heap_str("heap_rgs_g_", "payload_3"))), (20, '3'))
+        && pair_eq(by_rec_gs(.G("")), z)
+        && pair_eq(by_wrap_r_ab(.P { x: HoldR { r: .A(heap_str("heap_wr_1_", "pay_1")) }, y: HoldR { r: .End } }), (16, '1'))
+        && pair_eq(by_wrap_r_ab(.P { x: HoldR { r: .End }, y: HoldR { r: .A(heap_str("heap_wr_2_", "payload_2")) } }), (20, '2'))
+        && pair_eq(by_wrap_r_ba(.P { x: HoldR { r: .A(heap_str("heap_wr_3_", "pay_3")) }, y: HoldR { r: .A(heap_str("heap_wr_4_", "payload_4")) } }), (34, '4'))
+        && pair_eq(by_wrap_r_ba(.Empty), z)
+        && by_rec_m(.A(heap_str("heap_rm_a_", "payload_1"))) == 19
+        && by_rec_m(.B(heap_str("heap_rm_b_", "payload_2"))) == 19
+        && by_rec_m(.End) == 3
+        && by_outer_g_fb_ab(true, .Wrap(.A(LinTok { tag: 83 }))) == 83
+        && by_outer_g_fb_ab(false, .G) == 2
+        && by_outer_g_fb_ba(true, .G) == 1
+        && by_outer_g_fb_ba(false, .Wrap(.B(LinTok { tag: 84 }))) == 84
+        && by_rec_g_fb_ab(true, .A { s: heap_str("heap_rgf_1_", "payload_1"), flag: true }) == 20
+        && by_rec_g_fb_ab(false, .G) == 2
+        && by_rec_g_fb_ba(true, .G) == 1
+        && by_rec_g_fb_ba(false, .B(heap_str("heap_rgf_2_", "payload_2"))) == 20
+        && by_wrap_h_guarded_ab(true, .P { x: HoldI { i: .A(LinTok { tag: 2 }) }, y: HoldI { i: .B(LinTok { tag: 3 }) } }) == 203
+        && by_wrap_h_guarded_ab(true, .Empty) == 1
+        && by_wrap_h_guarded_ba(false, .P { x: HoldI { i: .A(LinTok { tag: 4 }) }, y: HoldI { i: .B(LinTok { tag: 5 }) } }) == 504
+        && by_wrap_h_guarded_ba(false, .Empty) == 0
+        && by_pair_h_ab(PairH { x: HoldI { i: .A(LinTok { tag: 1 }) }, y: HoldI { i: .B(LinTok { tag: 2 }) } }) == 102
+        && by_pair_h_ab(PairH { x: HoldI { i: .B(LinTok { tag: 3 }) }, y: HoldI { i: .A(LinTok { tag: 4 }) } }) == 403
+        && by_pair_h_ba(PairH { x: HoldI { i: .A(LinTok { tag: 5 }) }, y: HoldI { i: .B(LinTok { tag: 6 }) } }) == 605
+        && by_pair_h_ba(PairH { x: HoldI { i: .B(LinTok { tag: 7 }) }, y: HoldI { i: .A(LinTok { tag: 8 }) } }) == 807
+        && by_pair_h_guarded_ab(true, PairH { x: HoldI { i: .A(LinTok { tag: 2 }) }, y: HoldI { i: .B(LinTok { tag: 3 }) } }) == 203
+        && by_pair_h_guarded_ab(false, PairH { x: HoldI { i: .A(LinTok { tag: 2 }) }, y: HoldI { i: .B(LinTok { tag: 3 }) } }) == 23
+        && by_pair_h_guarded_ab(true, PairH { x: HoldI { i: .B(LinTok { tag: 2 }) }, y: HoldI { i: .A(LinTok { tag: 3 }) } }) == 302
+        && by_pair_h_guarded_ab(false, PairH { x: HoldI { i: .B(LinTok { tag: 2 }) }, y: HoldI { i: .A(LinTok { tag: 3 }) } }) == 23
+        && by_pair_h_guarded_ba(true, PairH { x: HoldI { i: .B(LinTok { tag: 4 }) }, y: HoldI { i: .A(LinTok { tag: 5 }) } }) == 504
+        && by_pair_h_guarded_ba(false, PairH { x: HoldI { i: .B(LinTok { tag: 4 }) }, y: HoldI { i: .A(LinTok { tag: 5 }) } }) == 45
+        && by_pair_h_guarded_ba(true, PairH { x: HoldI { i: .A(LinTok { tag: 4 }) }, y: HoldI { i: .B(LinTok { tag: 5 }) } }) == 405
+        && by_pair_h_guarded_ba(false, PairH { x: HoldI { i: .A(LinTok { tag: 4 }) }, y: HoldI { i: .B(LinTok { tag: 5 }) } }) == 45
+        && pair_eq(by_pair_r_ab(PairR { x: HoldR { r: .A(heap_str("heap_pr_1_", "pay_1")) }, y: HoldR { r: .End } }), (16, '1'))
+        && pair_eq(by_pair_r_ab(PairR { x: HoldR { r: .End }, y: HoldR { r: .A(heap_str("heap_pr_2_", "payload_2")) } }), (20, '2'))
+        && pair_eq(by_pair_r_ba(PairR { x: HoldR { r: .A(heap_str("heap_pr_3_", "pay_3")) }, y: HoldR { r: .A(heap_str("heap_pr_4_", "payload_4")) } }), (34, '4'))
+        && by_box_r(BoxR { r: .A(heap_str("heap_br_1_", "payload_1")), k: 1 }) == 19
+        && by_box_r(BoxR { r: .A(heap_str("heap_br_2_", "payload_2")), k: 2 }) == 19
+        && by_box_r(BoxR { r: .A(heap_str("heap_br_3_", "payload_3")), k: 9 }) == 28
+        && {
+            let hn = HNum { n: 40 }
+            let ok_v1 = by_e_view_lin(.A { h: hn, t: LinTok { tag: 2 }, s: heap_str("heap_ev_", "1234") }) == 42
+            let ok_v2 = by_e_view_lin(.B { h: hn, t: LinTok { tag: 7 }, s: heap_str("heap_ev_", "5678") }) == 47
+            ok_v1 && ok_v2
+        }
+        && by_e_h_lin(.A(HLinS { t: LinTok { tag: 3 }, s: heap_str("heap_ehl_", "123") })) == 1312
+        && by_e_h_lin(.B(HLinS { t: LinTok { tag: 4 }, s: "" })) == 400
+        && {
+            let tok = LinTok { tag: 7 }
+            let ok_p1 = by_ep_fresh(PViewT { s: heap_str("heap_ep_", "1234"), t: tok }) == 1207
+            let ok_p2 = by_ep_move(.B(PViewT { s: heap_str("heap_ep_", "12345"), t: tok })) == 1307
+            let ok_p3 = by_ep_match(PViewT { s: heap_str("heap_ep_", "123456"), t: tok }) == 1407
+            let ok_p4 = by_ep_join(true, .A(PViewT { s: heap_str("heap_ep_", "11"), t: tok }), .B(PViewT { s: heap_str("heap_ep_", "222"), t: tok })) == 1007
+            let ok_p5 = by_ep_join(false, .A(PViewT { s: heap_str("heap_ep_", "11"), t: tok }), .B(PViewT { s: heap_str("heap_ep_", "222"), t: tok })) == 1107
+            let ok_p6 = by_ep_let_move(.A(PViewT { s: heap_str("heap_ep_", "3333"), t: tok })) == 1207
+            let ok_p7 = by_ep_let_fresh(PViewT { s: heap_str("heap_ep_", "44444"), t: tok }) == 1307
+            let ok_p8 = by_ep_split_move(.B(PViewT { s: heap_str("heap_ep_", "55"), t: tok }), 1) == 1007
+            let ok_p9 = by_ep_split_fresh(PViewT { s: heap_str("heap_ep_", "666"), t: tok }, 2) == 1107
+            let _ = close_tok(move tok)
+            ok_p1 && ok_p2 && ok_p3 && ok_p4 && ok_p5 && ok_p6 && ok_p7 && ok_p8 && ok_p9
+        }
+        && {
+            let vh = VHold { h: HLinS { t: LinTok { tag: 9 }, s: heap_str("heap_vh_", "1234") } }
+            let ok_vl1 = by_e_view_lin2(.A { v: vh, t: LinTok { tag: 2 } }) == 1202
+            let ok_vl2 = by_e_view_lin2(.B { v: vh, t: LinTok { tag: 5 } }) == 1205
+            let _ = drain_h_lin_s(move vh.h)
+            ok_vl1 && ok_vl2
+        }
+        && by_e_h_lin_nom(.A(HLinS { t: LinTok { tag: 3 }, s: heap_str("heap_nom_", "123") })) == 1312
+        && by_e_h_lin_nom(.B(HLinS { t: LinTok { tag: 4 }, s: "" })) == 400
+        && by_e_h_lin_rec(.A(HLinS { t: LinTok { tag: 5 }, s: heap_str("heap_rec_", "123") })) == 1512
+        && by_e_h_lin_rec(.B(HLinS { t: LinTok { tag: 6 }, s: "" })) == 600
+        && by_e_h_lin_rec(.Next(.A(HLinS { t: LinTok { tag: 7 }, s: heap_str("heap_rec_", "12") }))) == 1721
+        && {
+            let vi: VInnerH = .A(HLinS { t: LinTok { tag: 9 }, s: heap_str("heap_vi_", "1234") })
+            let ok_cv1 = by_cons_vh_ab(.Br(vi)) == 12
+            let ok_cv2 = by_cons_vh_ba(.Br(vi)) == 12
+            let ok_cv3 = by_cons_vh_ab(.Own(LinTok { tag: 6 })) == 6
+            let cv_tmp: ConsVH = .Br(vi)
+            let ok_cv4 = by_cons_vh_is(cv_tmp) == 12
+            let _ = match move cv_tmp { .Own(t) => close_tok(move t), .Br(_) | .Empty => 0 }
+            let _ = match move vi { .A(h) | .B(h) => drain_h_lin_s(move h) }
+            ok_cv1 && ok_cv2 && ok_cv3 && ok_cv4
+        }
+        && {
+            let vhit: VHitH = .Hit(HLinS { t: LinTok { tag: 8 }, s: heap_str("heap_vhit_", "123") })
+            let ok_vh1 = by_out_vhit_is(.A { v: vhit, t: LinTok { tag: 4 } }) == 1304
+            let ok_vh2 = by_out_vhit_is(.B { v: vhit, t: LinTok { tag: 5 } }) == 1305
+            let _ = match move vhit { .Hit(h) => drain_h_lin_s(move h) }
+            ok_vh1 && ok_vh2
+        }
+        && {
+            let xy1: InXY = .X(41)
+            let xy2: InXY = .Y(42)
+            by_out_lin_xy(.A { v: xy1, t: LinTok { tag: 1 } }) == 42
+                && by_out_lin_xy(.B { v: xy2, t: LinTok { tag: 2 } }) == 44
+                && by_out_rec_xy(.A(xy2)) == 42 && by_out_rec_xy(.B(xy1)) == 41
+        }
+        && by_out_wrap_g(.Wrap(.A(HLinS { t: LinTok { tag: 2 }, s: heap_str("heap_wg_", "123") }))) == 211
+        && by_out_wrap_g(.Wrap(.B(HLinS { t: LinTok { tag: 3 }, s: heap_str("heap_wg_", "1234") }))) == 312
+        && by_out_wrap_g(.G(HLinS { t: LinTok { tag: 4 }, s: heap_str("heap_wg_", "12") })) == 1410
+        && by_out_wrap_g(.G(HLinS { t: LinTok { tag: 5 }, s: "" })) == 500
+        && {
+            let vb = VBoxH { inner: .B(HLinS { t: LinTok { tag: 6 }, s: heap_str("heap_vb_", "12345") }) }
+            let ok_vb = by_cons_vbh(.Br(vb)) == 13 && by_cons_vbh(.Own(LinTok { tag: 9 })) == 9
+            let _ = match move vb.inner { .A(h) | .B(h) => drain_h_lin_s(move h) }
+            ok_vb
+        }
+        && by_out_wrap_gc(.Wrap(.A(HLinS { t: LinTok { tag: 2 }, s: heap_str("heap_wgc_", "12") }))) == 211
+        && by_out_wrap_gc(.Wrap(.B(HLinS { t: LinTok { tag: 3 }, s: heap_str("heap_wgc_", "123") }))) == 312
+        && by_out_wrap_gc(.Wrap(.C(19))) == 19
+        && by_out_wrap_gc(.Wrap(.C(0))) == 0
+        && by_out_wrap_gc(.G(HLinS { t: LinTok { tag: 4 }, s: heap_str("heap_wgc_", "1") })) == 1410
+        && by_out_wrap_gc(.G(HLinS { t: LinTok { tag: 5 }, s: "" })) == 500
+        && by_out_wrap_gc_sep(.Wrap(.A(HLinS { t: LinTok { tag: 2 }, s: heap_str("heap_wgcs_", "12") }))) == 212
+        && by_out_wrap_gc_sep(.Wrap(.B(HLinS { t: LinTok { tag: 3 }, s: heap_str("heap_wgcs_", "123") }))) == 314
+        && by_out_wrap_gc_sep(.Wrap(.C(21))) == 21
+        && by_out_wrap_gc_sep(.Wrap(.C(0))) == 0
+        && by_out_wrap_gc_sep(.G(HLinS { t: LinTok { tag: 4 }, s: heap_str("heap_wgcs_", "1") })) == 1411
+        && by_out_wrap_gc_sep(.G(HLinS { t: LinTok { tag: 5 }, s: "" })) == 500
+        && {
+            let hn = HNum { n: 7 }
+            let ok_hv1 = by_out_hv(.A { h: HLinS { t: LinTok { tag: 2 }, s: heap_str("heap_hv_", "12") }, v: hn }) == 1217
+            let ok_hv2 = by_out_hv(.B { h: HLinS { t: LinTok { tag: 3 }, s: "" }, v: hn }) == 307
+            let ok_vh1 = by_out_vh(.A { v: hn, h: HLinS { t: LinTok { tag: 4 }, s: heap_str("heap_vh_", "123") } }) == 1418
+            let ok_vh2 = by_out_vh(.B { v: hn, h: HLinS { t: LinTok { tag: 5 }, s: "" } }) == 507
+            ok_hv1 && ok_hv2 && ok_vh1 && ok_vh2
+        }
+        && pair_eq(by_pair_w_ab(.P { x: .T(heap_str("heap_pw_x1_", "payload_1")), y: .U }), (1, '1'))
+        && pair_eq(by_pair_w_ab(.P { x: .U, y: .T(heap_str("heap_pw_y1_", "payload_2")) }), (1, '2'))
+        && pair_eq(by_pair_w_ab(.P { x: .T(heap_str("heap_pw_x2_", "pay_3")), y: .T(heap_str("heap_pw_y2_", "payload_4")) }), (20, '3'))
+        && pair_eq(by_pair_w_ab(.P { x: .U, y: .U }), z)
+        && pair_eq(by_pair_w_ab(.Empty), z)
+        && pair_eq(by_pair_w_ba(.P { x: .T(heap_str("heap_pw_x3_", "pay_5")), y: .U }), (1, '5'))
+        && pair_eq(by_pair_w_ba(.P { x: .U, y: .T(heap_str("heap_pw_y3_", "payload_6")) }), (1, '6'))
+        && pair_eq(by_pair_w_ba(.P { x: .T(heap_str("heap_pw_x4_", "pay_3")), y: .T(heap_str("heap_pw_y4_", "payload_4")) }), (16, '4'))
+        && pair_eq(by_pair_w_ba(.P { x: .U, y: .U }), z)
+    if ok { 8 } else { 0 }
+}
+"""
+    assert ris_run_status(src) == "ok 8"
+}
+
+test "sequential refutable let-else bindings evaluate in order" {
+    let body = "namespace app;\npriv enum Opt { Some(u64), None }\npub fn entry() -> u64 {\n    let acc: u64 = 0\n"
+    for i in 0..60 {
+        body.push("    let .Some(v) = Opt.Some(${i}) else { return 0 }\n    acc += v + 1\n")
+    }
+    body.push("    acc\n}\n")
+    assert ris_run_status(body) == "ok 1830"
+}
+
+test "or-patterns in is reject asymmetric binders, mismatched types, view splits, and test-only bindings" {
+    let hdr = """
+namespace t
+priv enum Value {
+    Text(str)
+    Code(str)
+    Num(u64)
+    Empty
+}
+priv enum Rec {
+    Info { msg: str }
+    Count { msg: u64 }
+}
+priv enum ViewMix {
+    Owned(str)
+    Viewed(view str)
+}
+priv linear struct LinTok { tag: u64 }
+priv struct LinHolder { item: LinTok }
+priv enum LinViewChoice {
+    Owned(LinTok)
+    Borrowed(view LinHolder)
+    Empty
+}
+priv enum LinAll {
+    A(LinTok)
+    B(LinTok)
+    C(LinTok)
+}
+@derive(Copy)
+priv struct CopyPair { x: u64 }
+priv struct PairHolder { p: CopyPair }
+priv linear enum ViewPair {
+    A(view PairHolder)
+    B(view PairHolder)
+}
+priv fn close_tok(move t: LinTok) -> u64 {
+    let LinTok { tag } = move t
+    tag
+}
+"""
+    let names = blood.drive_core.slot_names_of(.None)
+    // Resolver rejects asymmetric or-pattern binders (currently Construct.Destructure, b1692).
+    for bad_asym in [
+        "priv fn p(v: Value) -> u64 { if v is .Text(s) | .Empty { 1 } else { 0 } }",
+        "priv fn p(v: Value) -> u64 { if v is .Empty | .Text(s) { 1 } else { 0 } }",
+        "priv fn p(v: Value) -> u64 { if v is .Text(s) | .Code(t) { 1 } else { 0 } }",
+        "priv fn p(v: Value) -> u64 { if v is .Text(s) | _ { 1 } else { 0 } }",
+    ] {
+        let msg = ris_invalid_op_msg("${hdr}${bad_asym}", names)
+        assert msg != "accepted" && (msg.starts_with("unsupported construct: destructure") || msg.contains("pattern"))
+    }
+
+    let c_type_mismatch: blood.Code = .TypeMismatch
+    let c_unsupported: blood.Code = .UnsupportedPattern
+    let c_invalid_op: blood.Code = .InvalidOperator
+    let c_unbound: blood.Code = .UnboundName
+    let c_linear_not_consumed: blood.Code = .LinearNotConsumed
+    let c_linear_copy: blood.Code = .LinearCopy
+    let c_imm_borrow: blood.Code = .CannotMutateImmutableBorrow
+    for (body, want) in [
+        ("priv fn p(v: Value) -> u64 { if v is .Text(s) | .Num(s) { 1 } else { 0 } }", c_type_mismatch.name()),
+        ("priv fn p(v: Value) -> u64 { if v is .Text(s) | .Code(s) | .Num(s) { 1 } else { 0 } }", c_type_mismatch.name()),
+        ("priv fn p(r: Rec) -> u64 { if r is .Info { msg: msg } | .Count { msg } { 1 } else { 0 } }", c_type_mismatch.name()),
+        ("priv fn p(m: ViewMix) -> u64 { if m is .Owned(s) | .Viewed(s) { 1 } else { 0 } }", c_type_mismatch.name()),
+        ("priv fn p(m: ViewMix) -> u64 { if m is .Viewed(s) | .Owned(s) { 1 } else { 0 } }", c_type_mismatch.name()),
+        ("priv fn p(m: ViewMix) -> u64 { match m { .Owned(s) | .Viewed(s) => 1 } }", c_type_mismatch.name()),
+        ("priv fn p(m: ViewMix) -> u64 { match m { .Viewed(s) | .Owned(s) => 1 } }", c_type_mismatch.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { if move c is .Owned(t) | .Borrowed(LinHolder { item: t }) { close_tok(move t) } else { 0 } }", c_linear_copy.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { if move c is .Borrowed(LinHolder { item: t }) | .Owned(t) { close_tok(move t) } else { 0 } }", c_linear_copy.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { match move c { .Owned(t) | .Borrowed(LinHolder { item: t }) => close_tok(move t), .Empty => 0 } }", c_linear_copy.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { match move c { .Borrowed(LinHolder { item: t }) | .Owned(t) => close_tok(move t), .Empty => 0 } }", c_linear_copy.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { let .Owned(t) | .Borrowed(LinHolder { item: t }) = move c else { return 0 }; close_tok(move t) }", c_linear_copy.name()),
+        ("priv fn p(move c: LinViewChoice) -> u64 { let .Borrowed(LinHolder { item: t }) | .Owned(t) = move c else { return 0 }; close_tok(move t) }", c_linear_copy.name()),
+        ("priv fn p(v: Value) -> u64 { if v is .Text(s) | s { 1 } else { 0 } }", c_invalid_op.name()),
+        ("priv fn p(v: Value) -> bool { v is s | s }", c_invalid_op.name()),
+        ("priv fn p(v: Value) -> u64 { if !(v is .Text(s) | .Code(s)) { 1 } else { 0 } }", c_unsupported.name()),
+        ("priv fn p(v: Value) -> bool { let b = v is .Text(s) | .Code(s); b }", c_unsupported.name()),
+        ("priv fn p(v: Value) -> bool { v is .Text(s) | .Code(s) || true }", c_unsupported.name()),
+        ("priv fn p(v: Value) -> u64 { match v { _ if v is .Text(s) | .Code(s) => 1, _ => 0 } }", c_unsupported.name()),
+        ("priv fn p(v: Value) -> u64 { if v is .Text(_) | _ { 1 } else { 0 } }", c_unsupported.name()),
+        ("priv fn p(v: Value) -> u64 { if v is .Text(s) | .Code(s) { 1 } else { s.len() } }", c_unbound.name()),
+        ("priv fn p(v: Value) -> str { if v is .Text(s) | .Code(s) { let _ = s }; s }", c_unbound.name()),
+        ("priv fn p(move v: LinAll) -> u64 { if move v is .A(t) | .B(t) { close_tok(move t) } else { 0 } }", c_linear_not_consumed.name()),
+        ("priv fn p(move e: ViewPair) -> u64 { if move e is .A(PairHolder { p }) | .B(PairHolder { p }) { p.x = 42; p.x } else { 0 } }", c_imm_borrow.name()),
+        ("priv fn p(move e: ViewPair) -> u64 { match move e { .A(PairHolder { p }) | .B(PairHolder { p }) => { p.x = 42; p.x } } }", c_imm_borrow.name()),
+    ] {
+        let d = ris_check_rejected("${hdr}${body}")?
+        assert "${body}:${d.code.name()}" == "${body}:${want}"
+    }
+    let lc_rendered = ris_invalid_op_msg("${hdr}priv fn p(move c: LinViewChoice) -> u64 { if move c is .Owned(tok) | .Borrowed(LinHolder { item: tok }) { close_tok(move tok) } else { 0 } }", names)
+    assert lc_rendered.contains("linear_copy") && lc_rendered.contains("separate arms or tests") && !lc_rendered.contains("v0")
+
+    let lin_all_src = """
+namespace app
+priv linear struct LinTok { tag: u64 }
+priv enum LinAll {
+    A(LinTok)
+    B(LinTok)
+    C(LinTok)
+}
+priv fn close_tok(move t: LinTok) -> u64 {
+    let LinTok { tag } = move t
+    tag
+}
+priv fn mk_lin_all() -> LinAll { .A(LinTok { tag: 1 }) }
+pub fn entry() -> u64 {
+    if mk_lin_all() is .A(t) | .B(t) { close_tok(move t) } else { 0 }
+}
+"""
+    assert ris_run_status(lin_all_src).starts_with("rejected linear_not_consumed")
+
+    // Dropping a bound linear payload on an `&&` short-circuit edge is refused as `linear_not_consumed`.
+    let lin_guard_drop_src = """
+namespace app
+priv linear struct LinTok { tag: u64 }
+priv enum LinChoice {
+    Left(LinTok)
+    Right(LinTok)
+    Empty
+}
+priv fn close_tok(move t: LinTok) -> u64 {
+    let LinTok { tag } = move t
+    tag
+}
+priv fn mk_lin(k: u64) -> LinChoice {
+    if k == 0 { .Left(LinTok { tag: 7 }) } else { .Empty }
+}
+pub fn entry() -> u64 {
+    if mk_lin(0) is .Left(tok) | .Right(tok) && tok.tag > 10 { close_tok(move tok) } else { 0 }
+}
+"""
+    assert ris_run_status(lin_guard_drop_src).starts_with("rejected linear_not_consumed")
+
+    // Direct-AST checks on `ref_is_plan`: valid plans, nested `Or`, malformed `<2` alts,
+    // asymmetric slots, mismatched types, `view` vs owned mismatches, and the 1,024-row budget boundary.
+    let sig_types: Vec<blood.TyNode> = [
+        .Str,
+        .Int { signed: false, bits: 64 },
+        .View(blood.Ordinal.of(0)),
+    ]
+    let enum_sig = fx_sig(sig_types, .Enum {
+        origin: blood.NominalOrigin { a: 523, b: 1 },
+        ownership: .Affine,
+        variants: [
+            blood.SigVariant { name: "Text", fields: [blood.SigField { name: "0", ty: blood.Ordinal.of(0), has_default: false, private: false }] },
+            blood.SigVariant { name: "Code", fields: [blood.SigField { name: "0", ty: blood.Ordinal.of(0), has_default: false, private: false }] },
+            blood.SigVariant { name: "Num", fields: [blood.SigField { name: "0", ty: blood.Ordinal.of(1), has_default: false, private: false }] },
+            blood.SigVariant { name: "Empty", fields: [] },
+            blood.SigVariant { name: "TextView", fields: [blood.SigField { name: "0", ty: blood.Ordinal.of(2), has_default: false, private: false }] },
+        ],
+    })
+    let env = fx_env([], enum_sig)
+    let def0 = std.meta.Def { id: 0 }
+    let p_text = std.meta.Pat { id: 2 }
+    let p_pair = std.meta.Pat { id: 7 }
+    let alts_1024: Vec<std.meta.Pat> = [p_text for _ in 0..PAT_MAX_ROWS]
+    let alts_1025: Vec<std.meta.Pat> = [p_text for _ in 0..=PAT_MAX_ROWS]
+    // Nested expansion: 512 two-row `Or` pairs = 1,024 rows (ok); 512 pairs + 1 leaf = 1,025 rows (Budget).
+    let half = PAT_MAX_ROWS / 2
+    let nested_1024: Vec<std.meta.Pat> = [p_pair for _ in 0..half]
+    let nested_1025: Vec<std.meta.Pat> = [p_pair for _ in 0..half]
+    nested_1025.push(p_text)
+    let pats: Vec<std.meta.PatNode> = [
+        .Bind("s"),
+        .Bind("t"),
+        .Variant { ty: def0, variant: "Text", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 0 } }] },
+        .Variant { ty: def0, variant: "Code", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 0 } }] },
+        .Variant { ty: def0, variant: "Code", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 1 } }] },
+        .Variant { ty: def0, variant: "Num", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 0 } }] },
+        .Variant { ty: def0, variant: "Empty", fields: [] },
+        .Or([std.meta.Pat { id: 2 }, std.meta.Pat { id: 3 }]),
+        .Or([std.meta.Pat { id: 2 }, std.meta.Pat { id: 4 }]),
+        .Or([std.meta.Pat { id: 2 }, std.meta.Pat { id: 5 }]),
+        .Or([std.meta.Pat { id: 2 }, std.meta.Pat { id: 6 }]),
+        .Or([std.meta.Pat { id: 2 }]),
+        .Or([std.meta.Pat { id: 7 }, std.meta.Pat { id: 2 }]),
+        .Variant { ty: def0, variant: "TextView", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 0 } }] },
+        .Or([std.meta.Pat { id: 2 }, std.meta.Pat { id: 13 }]),
+        .Or([std.meta.Pat { id: 13 }, std.meta.Pat { id: 2 }]),
+        .Or(alts_1024),
+        .Or(alts_1025),
+        .Or(nested_1024),
+        .Or(nested_1025),
+    ]
+    env.d.pats = pats
+    let s = fx_state(env)
+    let tv = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(2))?
+    let ok_plan = ref_is_plan(env, mut s, std.meta.Pat { id: 7 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?
+    assert ok_plan.rows.len() == 2 && ok_plan.rows[0].slots.len() == 1 && ok_plan.rows[1].slots.len() == 1
+    assert ok_plan.rows[0].slots[0].name == "s" && ok_plan.rows[1].slots[0].name == "s"
+    assert ok_plan.rows[0].slots[0].place.path.len() == 1 && ok_plan.rows[1].slots[0].place.path.len() == 1
+    assert ok_plan.rows[0].slots[0].place.path[0] is .VariantField { variant: 0, index: 0, .. }
+    assert ok_plan.rows[1].slots[0].place.path[0] is .VariantField { variant: 1, index: 0, .. }
+
+    let nested_plan = ref_is_plan(env, mut s, std.meta.Pat { id: 12 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?
+    assert nested_plan.rows.len() == 3 && nested_plan.rows[2].slots.len() == 1 && nested_plan.rows[2].slots[0].name == "s"
+
+    assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: 8 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .UnsupportedPattern && diags[0].args.len() == 1 && diags[0].args[0] is .Word("t") && fx_site_is(diags[0].site, 2)
+        _ => ?
+    }
+    assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: 9 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .TypeMismatch && fx_site_is(diags[0].site, 2)
+        _ => ?
+    }
+    assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: 10 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .UnsupportedPattern && fx_site_is(diags[0].site, 2)
+        _ => ?
+    }
+    assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: 11 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+        blood.Unsupported { feature: .Construct(.Malformed), .. } => true
+        _ => ?
+    }
+    let bad_view_ids: [u64; 2] = [14, 15]
+    for bad_view_id in bad_view_ids {
+        assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: bad_view_id }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .TypeMismatch && fx_site_is(diags[0].site, 2)
+            _ => ?
+        }
+    }
+    let plan_1024 = ref_is_plan(env, mut s, std.meta.Pat { id: 16 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?
+    assert plan_1024.rows.len() == PAT_MAX_ROWS
+    let scoped_1024 = pat_scope(mut s, plan_1024, .Move)
+    let yes_1024 = s.b.new_block()
+    let rows_1024 = ref_rows(plan_1024, scoped_1024.bindings, yes_1024, fx_at(2))?
+    let root_1024 = pat_root(mut s, tv, .Whole)
+    let fuel_1024: u64 = 8192
+    pat_tree_owned(env, mut s, DecisionEnv { root: root_1024, origin: std.meta.Expr { id: 0 } }, move rows_1024, [], mut fuel_1024)?
+    // 1,024-row boundary with distinct descendant literal tests exercising `pat_switch_needs_shared_slot_binds`.
+    let sig_t2 = fx_sig([.Str, .Int { signed: false, bits: 64 }], .Enum {
+        origin: blood.NominalOrigin { a: 523, b: 2 },
+        ownership: .Affine,
+        variants: [
+            blood.SigVariant {
+                name: "Tag",
+                fields: [
+                    blood.SigField { name: "s", ty: blood.Ordinal.of(0), has_default: false, private: false },
+                    blood.SigField { name: "k", ty: blood.Ordinal.of(1), has_default: false, private: false },
+                ],
+            },
+            blood.SigVariant {
+                name: "Direct",
+                fields: [blood.SigField { name: "0", ty: blood.Ordinal.of(0), has_default: false, private: false }],
+            },
+        ],
+    })
+    let env2 = fx_env([], sig_t2)
+    let pats2: Vec<std.meta.PatNode> = [.Bind("s")]
+    let alts_dist: Vec<std.meta.Pat> = []
+    for k in 0..(PAT_MAX_ROWS - 1) {
+        let lit_id = pats2.len()
+        pats2.push(.U64 { value: k })
+        let var_id = pats2.len()
+        pats2.push(.Variant {
+            ty: def0,
+            variant: "Tag",
+            fields: [
+                std.meta.PatField { name: "s", pat: std.meta.Pat { id: 0 } },
+                std.meta.PatField { name: "k", pat: std.meta.Pat { id: lit_id } },
+            ],
+        })
+        alts_dist.push(std.meta.Pat { id: var_id })
+    }
+    let dir_id = pats2.len()
+    pats2.push(.Variant { ty: def0, variant: "Direct", fields: [std.meta.PatField { name: "0", pat: std.meta.Pat { id: 0 } }] })
+    alts_dist.push(std.meta.Pat { id: dir_id })
+    let or_dist_id = pats2.len()
+    pats2.push(.Or(alts_dist))
+    env2.d.pats = pats2
+    let s2 = fx_state(env2)
+    let tv2 = ty(mut s2, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(2))?
+    let plan_dist = ref_is_plan(env2, mut s2, std.meta.Pat { id: or_dist_id }, PatPlace { path: [], t: tv2 }, fx_at(2), PatTrail { ids: [] })?
+    assert plan_dist.rows.len() == PAT_MAX_ROWS
+    let scoped_dist = pat_scope(mut s2, plan_dist, .Move)
+    let yes_dist = s2.b.new_block()
+    let rows_dist = ref_rows(plan_dist, scoped_dist.bindings, yes_dist, fx_at(2))?
+    let root_dist = pat_root(mut s2, tv2, .Whole)
+    let fuel_dist: u64 = 16384
+    pat_tree_owned(env2, mut s2, DecisionEnv { root: root_dist, origin: std.meta.Expr { id: 0 } }, move rows_dist, [], mut fuel_dist)?
+    assert !s2.b.g.ops.rows.any(|op| op is .Bind)
+    assert ref_is_plan(env, mut s, std.meta.Pat { id: 18 }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?.rows.len() == PAT_MAX_ROWS
+    let budget_ids: [u64; 2] = [17, 19]
+    for budget_id in budget_ids {
+        assert try { let _ = ref_is_plan(env, mut s, std.meta.Pat { id: budget_id }, PatPlace { path: [], t: tv }, fx_at(2), PatTrail { ids: [] })?; false } catch {
+            blood.Unsupported { feature: .Budget, .. } => true
+            _ => ?
+        }
+    }
 }

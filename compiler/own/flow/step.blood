@@ -899,7 +899,7 @@ priv fn flow_step_value_op(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64) {
                 let bind_ty = ctx.g.locals.rows[blood.Ordinal.index(local)].ty
                 let bind_own = ctx.d.type_own[blood.Ordinal.index(bind_ty)]
                 let closure_keep = flow_bind_closure_keep(ctx.d, bind_ty, bind_own, ctx.g.uses.rows[ui].how)
-                if !mode_bind_moves(ctx.g, ctx.m.temp_mode, site) && (!(own_kind_bits(bind_own) || own_closure_lent(bind_own)) || closure_keep) {
+                if !mode_bind_moves_local(ctx.g, ctx.m, local, site) && (!(own_kind_bits(bind_own) || own_closure_lent(bind_own)) || closure_keep) {
                     if ctx.loans.use_loan[ui] is Option.Some(loan) {
                         flow_path_add_bit(ctx.d, mut cur.origins, into, blood.Ordinal.index(loan))
                         if closure_keep { flow_add_storage_tree_loans(ctx.d, ctx.loans, mut cur, into, oi) }
