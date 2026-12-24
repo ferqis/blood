@@ -90,12 +90,17 @@ pub fn std.r#test.assert_eq_str(label: str, got: str, want: str) needs { std.r#t
     }
 }
 
-/// Checks that two values are equal, printing `label` on failure. The bound is `Eq` alone.
-pub fn std.r#test.assert_eq<T: std.Eq>(label: str, got: T, want: T) needs { std.r#test.Asserts } {
+/// Checks that two values are equal, printing `label`, `got` and `want` on failure. The bound is
+/// `Eq` and `Show` so neither value is hidden.
+pub fn std.r#test.assert_eq<T: std.Eq + std.Show>(label: str, got: T, want: T) needs { std.r#test.Asserts } {
     if std.Eq.eq(got, want) {
         assert true
     } else {
-        std.r#test.fail_msg(label)
+        let got_text: str = "";
+        std.Show.show(got, mut got_text);
+        let want_text: str = "";
+        std.Show.show(want, mut want_text);
+        std.r#test.fail_msg("${label}: ${got_text} != ${want_text}")
     }
 }
 
