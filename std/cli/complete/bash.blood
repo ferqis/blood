@@ -707,7 +707,7 @@ priv fn bash_script(s: cli.Spec) -> str {
     }
     let skip_arms = ""
     for i in 0..s.cmds.len() {
-        if !s.cmds[i].is_default {
+        if !s.cmds[i].is_default && !s.cmds[i].hidden {
             skip_arms.push(bash_skip_arm(s, i, prog))
         }
     }
@@ -856,7 +856,7 @@ priv fn bash_script(s: cli.Spec) -> str {
     out.push("        \"\")\n")
     out.push(bash_cmd_arm(s, 0, has_pos_hints, fn_name, mut files))
     for i in 1..s.cmds.len() {
-        if !s.cmds[i].is_default {
+        if !s.cmds[i].is_default && !s.cmds[i].hidden {
             let arm: str = cmpl_relative(prog, cmd_path(s, i))
             out.push("        ${cmpl_squote(arm)})\n")
             out.push(bash_cmd_arm(s, i, has_pos_hints, fn_name, mut files))
