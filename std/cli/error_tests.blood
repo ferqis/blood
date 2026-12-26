@@ -114,6 +114,29 @@ pub const GFIND_TAIL: str = "\n\nUsage: gfind [OPTIONS] <PATTERN> [FILES]...\n\n
 /// The clap tail every `app` error ends with.
 pub const APP_TAIL: str = "\n\nUsage: app [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
 
+test "typo suggestions never reveal hidden flags or subcommands" {
+    let s = cli.root("app", "Demo CLI")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "trace", cli.Kind.Flag, cli.Attrs {
+        role: cli.ArgRole.Flag { short: "t", long: "trace" },
+        help: "Internal trace switch.",
+        hidden: true,
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "verbose", cli.Kind.Flag, cli.Attrs {
+        role: cli.ArgRole.Flag { long: "verbose" },
+        help: "Verbose output.",
+    })
+    let _ = cli.sub(mut s, cli.ROOT_CMD, "run", "Run app")
+    let diags = cli.sub(mut s, cli.ROOT_CMD, "diags", "Internal diagnostics")
+    cli.hide(mut s, diags)
+    let flag_err: cli.ParseError = cli.error_tests.parse_err(s, ["--trce"])
+    assert flag_err is cli.ParseError.UnknownFlag { suggestion: .None, .. }
+    let sub_err: cli.ParseError = cli.error_tests.parse_err(s, ["diag"])
+    assert sub_err is cli.ParseError.UnknownSubcommand { suggestion: .None, .. }
+    let close_err: cli.ParseError = cli.error_tests.parse_err(s, ["--verbos"])
+    assert close_err is cli.ParseError.UnknownFlag { suggestion }
+        && suggestion is .Some(value) && value == "--verbose"
+}
+
 test "unknown flag" {
     let s: cli.Spec = cli.error_tests.app()
     let err: cli.ParseError = cli.error_tests.parse_err(s.clone(), ["--bogus"])
