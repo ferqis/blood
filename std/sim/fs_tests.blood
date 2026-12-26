@@ -2616,6 +2616,24 @@ test "mem_tree_resolve rejects dot-dot across missing or non-dir segments and ke
     assert std.sim.mem_tree_exists(t, "/mk/second")?
 }
 
+test "mem_tree_make_dir_all rejects an empty path and mem_tree_remove_tree unlinks a symlink with a trailing slash" {
+    let t = std.sim.mem_tree()
+    assert try { std.sim.mem_tree_make_dir_all(mut t, "")?; false } catch {
+        std.sys.IoError { kind, .. } => kind is .Invalid,
+    }
+    std.sim.mem_tree_make_dir_all(mut t, "/target")?
+    std.sim.mem_tree_write(mut t, "/target/keep", [7u8])?
+    std.sim.mem_tree_symlink(mut t, "/ln", "target")?
+    std.sim.mem_tree_remove_tree(mut t, "/ln/")?
+    assert !std.sim.mem_tree_exists(t, "/ln")?
+    assert std.sim.mem_tree_read(t, "/target/keep")? == [7u8]
+    std.sim.mem_tree_write(mut t, "/f", [1u8])?
+    assert try { std.sim.mem_tree_remove_tree(mut t, "/f/")?; false } catch {
+        std.sys.IoError { kind, .. } => kind is .NotDir,
+    }
+    assert std.sim.mem_tree_read(t, "/f")? == [1u8]
+}
+
 priv struct SimCopySpyState {
     fs: std.sim.SimFs,
     log: Vec<str>,
